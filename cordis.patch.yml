@@ -1,0 +1,10 @@
+# Mount dsh-mneko into a DSH profile.
+- insert:
+    - id: mneko
+      name: dsh-mneko
+      config:
+        autoStart: true
+        injectMemory: true
+        registerTools: true
+        routingGuidance: true
+        timeoutMs: 30000
