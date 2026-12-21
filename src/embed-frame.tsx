@@ -120,22 +120,26 @@ export const MnekoEmbedFrame = React.forwardRef<MnekoEmbedFrameHandle, MnekoEmbe
     }, [ready, dark, themeVars])
 
     // A click selects the topic once. Subsequent workspace changes must not
-    // replay the last click or keep the previous project in view.
+    // replay the last click, keep the previous project in view, or passively
+    // pop open Mneko's floating search dialog without an explicit query.
     const sentSelection = useRef<MnekoEmbedFrameProps['selection']>(undefined)
     useEffect(() => {
       if (!ready) {
         sentSelection.current = undefined
         return
       }
-      if (selection && sentSelection.current !== selection) {
+      if (!selection) {
+        sentSelection.current = undefined
+      } else if (sentSelection.current !== selection) {
         sentSelection.current = selection
         postToFrame('mneko:context', selection)
         return
       }
-      if (!workspace && !query) return
+      const trimmedQuery = query?.trim()
+      if (!trimmedQuery) return
       postToFrame('mneko:context', {
+        query: trimmedQuery,
         ...(workspace ? { workspace } : {}),
-        ...(query ? { query } : {}),
       })
     }, [ready, workspace, query, selection])
 

@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { MnekoSettings, MnekoSettingsIcon } from './settings.tsx'
 import { MnekoMark } from './mark.tsx'
-import { MnekoEmbedFrame, type MnekoEmbedFrameHandle } from './embed-frame.tsx'
+import { MnekoEmbedFrame, type MnekoEmbedFrameHandle, type MnekoEmbedFrameProps } from './embed-frame.tsx'
+export { MnekoEmbedFrame, type MnekoEmbedFrameHandle, type MnekoEmbedFrameProps }
 import { MNEKO_PLUGIN_ID, MNEKO_RPC_CHANNEL, type MnekoClientStatus, type MnekoPreferenceKey, type MnekoRpcResult } from './protocol.ts'
 import clientCss from './client.css'
 

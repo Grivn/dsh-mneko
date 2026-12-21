@@ -12,7 +12,7 @@ Local **Mneko** companion & memory bridge plugin for **DeepSeek Harness (DSH)**.
 2. **Embedded Web UI (`iframe` + `mneko:host:v1` + DSH Native Right Sidebar)**:
    - Exposes a loopback-only Host RPC channel (`/mneko-rpc`) so the browser receives an authenticated local `embedUrl` (`http://127.0.0.1:<port>/app/?host=dsh#token=...`) without touching the filesystem.
    - Integrates directly with DSH's native Right Sidebar (`@deepseek-ai/dsh-client-ui-sidebar-right`, including a native **「开始 → Mneko」** guide card, split/float/fullscreen pane support, compact session header icon trigger, sidebar footer action, and `⌥M` toggle), falling back cleanly on older DSH hosts.
-   - Syncs DSH dark/light theme tokens (`mneko:theme`) and active session workspace (`mneko:context`) live into the iframe.
+   - Syncs DSH dark/light theme tokens (`mneko:theme`) and explicit topic/pane/search navigation (`mneko:context`) into the iframe.
 3. **Agent Memory Integration**:
    - Hooks DSH `agent/pre-step` on root agents (skipping subagents) to call local `POST /api/v1/wake` (`agentKind: "dsh"`) for the initial catalog.
    - Registers `mneko_zoom` and `mneko_recall` for local context. The desktop app handles topic changes and task submission. Workers require the complete `MNEKO_ENDPOINT`, `MNEKO_API_KEY`, `MNEKO_USER_ID`, `MNEKO_WINDOW_ID` and `MNEKO_CWD` binding. A missing or rejected worker binding never starts a daemon or opens the desktop connection. A supplied `MNEKO_WAKE_HANDOFF=1` suppresses duplicate injection.

@@ -1,6 +1,6 @@
 {
   "name": "dsh-mneko",
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "description": "Follow topics and tasks across conversations with the local Mneko panel and tools in DeepSeek Harness.",
   "license": "MIT",
   "repository": {
