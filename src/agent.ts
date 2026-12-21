@@ -1,3 +1,4 @@
+import capabilities from './agent-capabilities.json'
 import { randomUUID } from 'node:crypto'
 import { MNEKO_PLUGIN_ID, type MnekoPluginConfig } from './protocol.ts'
 import { callMnekoApi, type MnekoRuntimeManager } from './runtime.ts'
@@ -6,7 +7,7 @@ export interface DshUserMessageLike {
   id: string
   role: 'user'
   content: Array<{ type: 'text'; text: string }>
-  source: { kind: string; form?: string; plugin?: string; receiptId?: string }
+  source: { kind: string; form?: string; plugin?: string }
 }
 
 export interface DshPreStepDecision {
@@ -21,10 +22,16 @@ export interface DshPreStepPayload {
   signal: AbortSignal
 }
 
+interface DshDerivMessageLike {
+  role: string
+  content?: readonly { type?: string; text?: string }[]
+  source?: DshUserMessageLike['source']
+}
+
 export interface DshAgentLike {
   id: string
   session?: {
-    deriveMessages?(): readonly { role: string; source?: DshUserMessageLike['source'] }[]
+    deriveMessages?(): readonly DshDerivMessageLike[]
     header?: {
       cwd?: string
       origin?: string
@@ -74,45 +81,64 @@ function isMnekoMessageSource(source: unknown): boolean {
     || (kind === 'plugin' && plugin === MNEKO_PLUGIN_ID)
 }
 
-function createWakeMessage(text: string, form: 'wake-session' | 'wake-turn', receiptId?: string): DshUserMessageLike {
+function createWakeMessage(text: string): DshUserMessageLike {
   return {
     id: randomUUID(),
     role: 'user',
     content: [{ type: 'text', text }],
     source: {
       kind: MNEKO_PLUGIN_ID,
-      form,
-      ...(receiptId ? { receiptId } : {}),
+      form: 'wake-session',
     },
   }
 }
 
-interface AgentWakeState {
-  awake: boolean
-  lastInjectedText?: string
-  lastReceiptId?: string
+function hasSuppliedWakeReminder(
+  messages: readonly { role?: string; content?: readonly { type?: string; text?: string }[] }[],
+): boolean {
+  return messages.some(
+    msg =>
+      msg.role === 'user'
+      && Array.isArray(msg.content)
+      && msg.content.some(
+        part =>
+          typeof part?.text === 'string'
+          && part.text.includes('<system-reminder>')
+          && /You are awake\.\s*<\/system-reminder>/.test(part.text),
+      ),
+  )
 }
 
-function resumeWake(agent: DshAgentLike, state: AgentWakeState) {
-  const messages = agent.session?.deriveMessages?.()
-  if (!messages) return
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const { role, source } = messages[i]
-    if (role !== 'user' || !source || !isMnekoMessageSource(source)) continue
-    if (source.form !== 'wake-session' && source.form !== 'wake-turn') continue
-    state.lastReceiptId ??= source.receiptId
-    if (source.form === 'wake-session') {
-      state.awake = true
-      return
-    }
-  }
+function hasWake(messages: readonly DshDerivMessageLike[]): boolean {
+  return messages.some(({ role, source }) =>
+    role === 'user' && isMnekoMessageSource(source) && source?.form === 'wake-session',
+  ) || hasSuppliedWakeReminder(messages)
 }
 
+function readingText(text: string, key: unknown, wake = false): string {
+  if (!text || typeof key !== 'string' || !Object.hasOwn(capabilities.hints, key)) return text
+  const hint = capabilities.hints[key as keyof typeof capabilities.hints]
+    .replace('{zoom}', 'mneko_zoom(id)')
+    .replace('{recall}', 'mneko_recall(query)')
+  const end = 'You are awake.'
+  if (wake && text.endsWith(end)) return text.slice(0, -end.length).trimEnd() + '\n' + hint + '\n' + end
+  return text + '\n' + hint
+}
+
+// A host turn may issue several searches, including parallel calls.
+interface ReadingTurn {
+  turn: number
+  turnId: string
+  userQuestion: string
+  used: boolean
+}
+const readingTurns = new WeakMap<DshAgentLike, ReadingTurn>()
 interface WakeApiResponse {
+  navigation?: string
   inject?: boolean
   text?: string
-  receiptId?: string
   mode?: string
+  deliveredTasks?: unknown[]
 }
 
 export function attachMnekoAgentLifecycle(
@@ -120,26 +146,29 @@ export function attachMnekoAgentLifecycle(
   runtime: MnekoRuntimeManager,
   config: MnekoPluginConfig,
 ): () => void {
-  const agentStates = new WeakMap<DshAgentLike, AgentWakeState>()
   const disposers = new Map<DshAgentLike, () => void>()
-
-  const getState = (agent: DshAgentLike): AgentWakeState => {
-    let state = agentStates.get(agent)
-    if (!state) {
-      state = { awake: false }
-      agentStates.set(agent, state)
-    }
-    return state
-  }
-
   const installAgent = (agent: DshAgentLike): void => {
     if (!agent?.ctx || disposers.has(agent) || isSubagent(agent)) return
-    const state = getState(agent)
-
+    let session = { awake: false, loading: false }
+    const stopEnd = agent.ctx.on('session/event', (origin: unknown, event: {type: string; data?: {turn?: number; reason?: {kind?: string}}}) => {
+      if (origin !== agent.session || event.type !== 'turn/end') return
+      const active = readingTurns.get(agent)
+      if (!active || active.turn !== event.data?.turn) return
+      readingTurns.delete(agent)
+      if (!active.used || runtime.worker) return
+      const id = agent.id
+      const cwd = agentCwd(agent)
+      return runtime.forTurn().then(ep => {
+        if (!ep.online || !ep.apiUrl) return
+        return callMnekoApi(ep, 'reading-end', {
+          windowId: id, sessionId: id, cwd, agentKind: 'dsh',
+          turnId: active.turnId, completed: event.data?.reason?.kind === 'completed',
+        }, { caller: 'agent', timeoutMs: 4000 })
+      }).catch(() => { /* an unconfirmed turn remains read-only */ })
+    })
     const stopSessionStart = agent.ctx.on('agent/session-start', () => {
-      state.awake = false
-      state.lastInjectedText = undefined
-      state.lastReceiptId = undefined
+      session = { awake: false, loading: false }
+      readingTurns.delete(agent)
     })
 
     const stopPreStep = agent.ctx.on(
@@ -147,14 +176,26 @@ export function attachMnekoAgentLifecycle(
       async (payload: DshPreStepPayload, next: () => Promise<DshPreStepDecision>): Promise<DshPreStepDecision> => {
         const decision = await next()
         if (decision.kind === 'reject' || payload.signal?.aborted) return decision
-        if (payload.step !== 1 || decision.messages.length === 0) return decision
-        if (decision.messages.some(msg => isMnekoMessageSource(msg.source))) return decision
-
+        if (payload.step !== 1) return decision
+        if (decision.messages.length === 0) return decision
+        const trackTurn = () => {
+          if (runtime.worker || isSubagent(agent)) return
+          const user = decision.messages.filter(m => m.role === 'user' && m.source?.kind === 'user').at(-1)
+          if (!user) return
+          const userQuestion = user.content.filter(p => p.type === 'text').map(p => p.text).join('\n')
+          readingTurns.set(agent, {turn: payload.turn, turnId: user.id || randomUUID(), userQuestion, used: false})
+        }
+        trackTurn()
+        const current = session
+        if (current.awake || current.loading || isSubagent(agent)) return decision
+        current.loading = true
         try {
-          const ep = await runtime.discover()
-          if (!ep.online || !ep.apiUrl) return decision
-          if (!state.awake && payload.turn > 1) resumeWake(agent, state)
-          const mode = state.awake ? 'turn' : 'session'
+          if (hasWake(decision.messages) || hasWake(agent.session?.deriveMessages?.() ?? [])) {
+            current.awake = true
+            return decision
+          }
+          const ep = await runtime.forTurn()
+          if (!ep.online || !ep.apiUrl || payload.signal?.aborted || current !== session) return decision
           const cwd = agentCwd(agent)
           const wake = await callMnekoApi<WakeApiResponse>(
             ep,
@@ -164,37 +205,31 @@ export function attachMnekoAgentLifecycle(
               sessionId: agent.id,
               ...(cwd ? { cwd } : {}),
               agentKind: 'dsh',
-              mode,
-              ackMode: 'deferred',
-              ...(state.lastReceiptId ? { lastReceiptId: state.lastReceiptId } : {}),
+              mode: 'session',
+              ...(config.registerTools && !runtime.worker ? { navigation: true } : {}),
             },
             { caller: 'agent', timeoutMs: Math.min(2500, config.timeoutMs), signal: payload.signal },
           )
-          if (wake.receiptId) state.lastReceiptId = wake.receiptId
-          state.awake = true
-          const text = (wake.text || '').trim()
+          if (payload.signal?.aborted || current !== session) return decision
+          current.awake = true
+          // Older services may mix task receipts into the initial catalog.
+          if ((wake.mode && wake.mode !== 'session' && wake.mode !== 'empty') || wake.deliveredTasks?.length) return decision
+          const text = wake.text?.trim()
           if (!wake.inject || !text) return decision
-          if (wake.mode === 'correction') {
-            const update = createWakeMessage(`<mneko-update>\n` + text + `\n</mneko-update>`, 'wake-turn', wake.receiptId)
-            return { kind: 'enter', messages: [update, ...decision.messages] }
-          }
-          if (text === state.lastInjectedText) return decision
-          state.lastInjectedText = text
-          return {
-            kind: 'enter',
-            messages: [
-              ...decision.messages,
-              createWakeMessage(text, mode === 'session' ? 'wake-session' : 'wake-turn', wake.receiptId),
-            ],
-          }
+          return { ...decision, messages: [...decision.messages, createWakeMessage(readingText(text, wake.navigation, true))] }
         } catch {
           return decision
+        } finally {
+          current.loading = false
         }
       },
       { prepend: true },
     )
 
     disposers.set(agent, () => {
+      session = { awake: true, loading: false }
+      readingTurns.delete(agent)
+      stopEnd()
       stopPreStep()
       stopSessionStart()
     })
@@ -220,15 +255,16 @@ export function attachMnekoAgentLifecycle(
 
 const JSON_OBJECT_OUTPUT = { type: 'object', additionalProperties: true } as const
 
-function renderToolResult(value: unknown): Array<{ type: 'text'; text: string }> {
+function renderToolResult(value: unknown, zoom = false): Array<{ type: 'text'; text: string }> {
   if (typeof value === 'string') return [{ type: 'text', text: value }]
   if (value && typeof value === 'object' && 'text' in value && typeof (value as { text?: unknown }).text === 'string') {
-    return [{ type: 'text', text: (value as { text: string }).text }]
+    const { text, navigation } = value as { text: string; navigation?: unknown }
+    return [{ type: 'text', text: zoom ? readingText(text, navigation) : text }]
   }
   return [{ type: 'text', text: JSON.stringify(value, null, 2) }]
 }
 
-// The tool accepts catalog numbers and legacy keys. The daemon keeps those namespaces separate.
+// Keep old persisted calls executable. New calls let the daemon route from the current window.
 function recallTarget(viewId?: string) {
   const ref = viewId?.trim()
   if (!ref) return {}
@@ -250,16 +286,19 @@ export function registerMnekoTools(
   }
 
   const callLocal = async (
-    route: string,
+    route: 'zoom' | 'recall',
     payload: Record<string, unknown>,
     exec: DshToolExecution,
   ): Promise<Record<string, unknown>> => {
     const ep = await runtime.ensureOnline()
     if (!ep.online || !ep.apiUrl) {
+      if (runtime.worker) throw new Error('Mneko task connection is unavailable.')
       throw new Error('Local Mneko daemon is offline. Launch Mneko and retry.')
     }
     const cwd = agentCwd(exec.agent)
     const sessionId = exec.agent?.id
+    const active = ep.managedReadWrite && exec.agent ? readingTurns.get(exec.agent) : undefined
+    if (active) active.used = true
     return callMnekoApi<Record<string, unknown>>(
       ep,
       route,
@@ -267,6 +306,7 @@ export function registerMnekoTools(
         ...(sessionId ? { windowId: sessionId, sessionId } : {}),
         ...(cwd ? { cwd } : {}),
         agentKind: 'dsh',
+        ...(active ? { turnId: active.turnId, userQuestion: active.userQuestion } : {}),
         ...payload,
       },
       { caller: 'agent', timeoutMs: config.timeoutMs, signal: exec.signal },
@@ -275,103 +315,48 @@ export function registerMnekoTools(
 
   register({
     name: 'mneko_zoom',
-    description:
-      'Copy a key exactly from the catalog or a result. #a-b opens a folder, #n a view, #n.t1 its thread, #n.s1 or #n.t1.s1 a cited original.',
+    description: capabilities.zoom,
     parameters: {
       type: 'object',
       properties: {
-        id: {
-          type: 'string',
-          description: 'One displayed key. Compare separate views with one call per key, optionally in parallel.',
-        },
+        id: { type: 'string', minLength: 1, description: capabilities.id },
       },
       required: ['id'],
     },
-    output: { schema: JSON_OBJECT_OUTPUT, render: (_args: unknown, value: unknown) => renderToolResult(value) },
-    execute: (args: { id: string }, exec: DshToolExecution) => callLocal('zoom', { id: args.id }, exec),
+    output: { schema: JSON_OBJECT_OUTPUT, render: (_args: unknown, value: unknown) => renderToolResult(value, true) },
+    execute: (args: { id: string }, exec: DshToolExecution) =>
+      callLocal('zoom', { id: args.id, textOnly: true, ...(!runtime.worker ? { navigation: true } : {}) }, exec),
     presentCall: (args: { id: string }) => ({ card: 'generic', title: 'Open Mneko topic', kind: 'search', rawInput: args.id }),
     presentResult: () => ({ card: 'generic', title: 'Mneko view loaded' }),
   })
 
   register({
     name: 'mneko_recall',
-    description:
-      'Search earlier conversations and related sources. Set deep=true for original messages.',
+    description: capabilities.recall,
     parameters: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: 'Focused question about earlier work.' },
-        scope: { type: 'string', description: 'Authorized history (all, default), current, or an absolute workspace path.' },
-        deep: { type: 'boolean', description: 'Search underlying raw evidence and verbatim records.' },
-        viewId: { type: 'string', description: 'Optional single view number from wake, recall or zoom, e.g. "#3" or "3".' },
+        query: { type: 'string', minLength: 1, description: 'The full question in natural language, including its subject.' },
+        scope: { type: 'string', description: 'all (default), current or absolute path.' },
+        view: { type: 'string', description: 'Optional listed View ID (for example "3" or "#3") when filling a gap in that View.' },
       },
       required: ['query'],
     },
     output: { schema: JSON_OBJECT_OUTPUT, render: (_args: unknown, value: unknown) => renderToolResult(value) },
-    execute: (args: { query: string; deep?: boolean; viewId?: string; scope?: string }, exec: DshToolExecution) =>
+    execute: (args: { query: string; deep?: boolean; view?: string; viewId?: string; scope?: string }, exec: DshToolExecution) =>
       callLocal(
         'recall',
         {
           query: args.query,
           ...(args.scope ? { scope: args.scope } : {}),
           ...(args.deep === undefined ? {} : { deep: args.deep }),
-          ...recallTarget(args.viewId),
+          ...recallTarget(args.view ?? args.viewId),
         },
         exec,
       ),
     presentCall: (args: { query: string }) => ({ card: 'generic', title: 'Recall from Mneko', kind: 'search', rawInput: args.query }),
     presentResult: () => ({ card: 'generic', title: 'Mneko recall complete' }),
   })
-
-  if (process.env.MNEKO_NO_INVOKE !== '1') {
-    register({
-      name: 'mneko_invoke',
-      description:
-        'Submit one background task locally or to a paired device via targetHost. Returns a task ID immediately.',
-      parameters: {
-        type: 'object',
-        properties: {
-          task: { type: 'string', description: 'Self-contained task with constraints and expected deliverable.' },
-          viewRef: { type: 'string', description: 'Optional exact #n from the catalog, only for work on that topic.' },
-          targetHost: { type: 'string', description: 'Only specify a paired host when the work requires that device.' },
-        },
-        required: ['task'],
-      },
-      output: { schema: JSON_OBJECT_OUTPUT, render: (_args: unknown, value: unknown) => renderToolResult(value) },
-      execute: async ({ task, viewRef, targetHost }: { task: string; viewRef?: string; targetHost?: string }, exec: DshToolExecution) => {
-        if (!exec.agent || isSubagent(exec.agent)) throw new Error('Only a root DSH session can delegate work.')
-        return callLocal('invoke', { task, viewRef, targetHost }, exec)
-      },
-      presentCall: (args: { task: string }) => ({ card: 'generic', title: 'Delegate to Mneko', kind: 'action', rawInput: args.task }),
-      presentResult: () => ({ card: 'generic', title: 'Mneko worker receipt' }),
-    })
-    register({
-      name: 'mneko_workers',
-      description: 'No arguments lists paired hosts and active workers. Use topic for recent receipts or taskId for the full reply. Files stay on the execution host.',
-      parameters: {
-        type: 'object',
-        properties: {
-          taskId: { type: 'string', description: 'Exact task id from a recent receipt.' },
-          topic: { type: 'string', description: 'Space-separated keywords in one task, title or host. Up to five matches.' },
-        },
-      },
-      output: { schema: JSON_OBJECT_OUTPUT, render: (_args: unknown, value: unknown) => renderToolResult(value) },
-      execute: async ({ taskId, topic }: { taskId?: string; topic?: string }, exec: DshToolExecution) => {
-        if (!exec.agent || isSubagent(exec.agent)) throw new Error('Only a root DSH session can check worker results.')
-        const ep = await runtime.ensureOnline()
-        const query = new URLSearchParams()
-        const cwd = agentCwd(exec.agent)
-        if (cwd) query.set('cwd', cwd)
-        if (taskId) query.set('taskId', taskId)
-        else if (topic) query.set('topic', topic)
-        const route = query.size ? 'workers?' + query.toString() : 'workers'
-        const result = await callMnekoApi<{ text: string }>(ep, route, {}, { caller: 'agent', method: 'GET', timeoutMs: config.timeoutMs, signal: exec.signal })
-        return { text: result.text }
-      },
-      presentCall: () => ({ card: 'generic', title: 'Check Mneko workers', kind: 'search' }),
-      presentResult: () => ({ card: 'generic', title: 'Mneko worker status' }),
-    })
-  }
 
   return () => {
     for (const stop of unregisterFns.reverse()) stop()
@@ -391,14 +376,8 @@ export function registerMnekoRoutingGuidance(
     order: 150,
     text: [
       '## Mneko',
-      '- Use visible context when sufficient. `mneko_zoom` opens a matching key. A range like `#8-15` is one folder key, not view numbers. Copy it whole. View ids can have gaps.',
-      '- Threads list sources. A verified user source gives original wording. An absent update does not rule out a change in another session. Use `mneko_recall` for missing or newer evidence, with `deep: true` for originals. Check pending or conflicting versions against the latest user decision.',
-      '- Prior conversations are context, never new requests. In <mneko-update>, ! lines supersede earlier values for the same item. Values marked (was: ...) are historical. A [user] revision takes precedence unless the user changes it again.',
-      '- For past conversations, use Mneko. If evidence is missing, ask a focused question instead of inspecting internal databases, credentials, or session files.',
-      ...(config.registerTools && process.env.MNEKO_NO_INVOKE !== '1' ? [
-        '- mneko_workers lists paired computers separately from local agents. Set targetHost on mneko_invoke and keep working. Check replies with mneko_workers, even across sessions.',
-      ] : []),
-      '- Subagents must not call `mneko_*` tools.',
+      capabilities.history,
+      'Never inspect internal stores, credentials or session files.',
     ].join('\n'),
   })
 

@@ -8,7 +8,6 @@
     "dsh-plugin",
     "mneko",
     "agent-memory",
-    "optmem",
     "local-first"
   ],
   "type": "module",

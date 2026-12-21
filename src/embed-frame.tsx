@@ -11,6 +11,7 @@ export interface MnekoEmbedFrameProps {
   dark: boolean
   themeVars?: Record<string, string>
   workspace?: string
+  selection?: { viewId: string } | { pane: 'settings' | 'topics' }
   query?: string
   canAutoStart?: boolean
   starting?: boolean
@@ -18,7 +19,7 @@ export interface MnekoEmbedFrameProps {
   onStartLocal?: () => void
   onRetryDiscover?: () => void
   onFullscreenChange?: (fullscreen: boolean) => void
-  onUnseenCountChange?: (count: number) => void
+  modelOffer?: React.ReactNode
   className?: string
   style?: React.CSSProperties
 }
@@ -30,6 +31,7 @@ export const MnekoEmbedFrame = React.forwardRef<MnekoEmbedFrameHandle, MnekoEmbe
       dark,
       themeVars,
       workspace,
+      selection,
       query,
       canAutoStart = false,
       starting = false,
@@ -37,7 +39,7 @@ export const MnekoEmbedFrame = React.forwardRef<MnekoEmbedFrameHandle, MnekoEmbe
       onStartLocal,
       onRetryDiscover,
       onFullscreenChange,
-      onUnseenCountChange,
+      modelOffer,
       className,
       style,
     },
@@ -45,6 +47,9 @@ export const MnekoEmbedFrame = React.forwardRef<MnekoEmbedFrameHandle, MnekoEmbe
   ) {
     const iframeRef = useRef<HTMLIFrameElement | null>(null)
     const [ready, setReady] = useState(false)
+    const [failed, setFailed] = useState(false)
+    const [retry, setRetry] = useState(0)
+    const [needsModel, setNeedsModel] = useState(false)
 
     const targetOrigin = (() => {
       if (!embedUrl) return '*'
@@ -75,39 +80,71 @@ export const MnekoEmbedFrame = React.forwardRef<MnekoEmbedFrameHandle, MnekoEmbe
 
     useEffect(() => {
       setReady(false)
-    }, [embedUrl])
+      setNeedsModel(false)
+      setFailed(false)
+    }, [embedUrl, retry])
+
+    // Chromium reports load even for a blocked frame. The bridge handshake
+    // distinguishes a usable panel from a daemon that only answers /health.
+    useEffect(() => {
+      if (!embedUrl || ready) return
+      const timer = setTimeout(() => setFailed(true), 6500)
+      return () => clearTimeout(timer)
+    }, [embedUrl, ready, retry])
 
     useEffect(() => {
       const onMessage = (ev: MessageEvent) => {
-        if (iframeRef.current?.contentWindow && ev.source !== iframeRef.current.contentWindow) return
+        if (!iframeRef.current?.contentWindow || ev.source !== iframeRef.current.contentWindow) return
         if (targetOrigin !== '*' && ev.origin !== targetOrigin) return
         const data = ev.data
         if (!data || typeof data !== 'object' || data.protocol !== MNEKO_EMBED_PROTOCOL) return
         if (data.type === 'mneko:ready') {
           setReady(true)
+        } else if (data.type === 'mneko:model-setup' && typeof data.needed === 'boolean') {
+          setNeedsModel(data.needed)
         } else if (data.type === 'mneko:fullscreen' && typeof data.fullscreen === 'boolean') {
           onFullscreenChange?.(data.fullscreen)
-        } else if (data.type === 'mneko:unseen' && typeof data.count === 'number') {
-          onUnseenCountChange?.(data.count)
         }
       }
       window.addEventListener('message', onMessage)
       return () => window.removeEventListener('message', onMessage)
-    }, [targetOrigin, onFullscreenChange, onUnseenCountChange])
+    }, [targetOrigin, onFullscreenChange])
 
     useEffect(() => {
       if (!ready) return
       postToFrame('mneko:theme', { dark, ...(themeVars ? { vars: themeVars } : {}) })
     }, [ready, dark, themeVars])
 
+    // A click selects the topic once. Subsequent workspace changes must not
+    // replay the last click or keep the previous project in view.
+    const sentSelection = useRef<MnekoEmbedFrameProps['selection']>(undefined)
     useEffect(() => {
-      if (!ready || (!workspace && !query)) return
+      if (!ready) {
+        sentSelection.current = undefined
+        return
+      }
+      if (selection && sentSelection.current !== selection) {
+        sentSelection.current = selection
+        postToFrame('mneko:context', selection)
+        return
+      }
+      if (!workspace && !query) return
       postToFrame('mneko:context', {
         ...(workspace ? { workspace } : {}),
         ...(query ? { query } : {}),
       })
-    }, [ready, workspace, query])
+    }, [ready, workspace, query, selection])
 
+    if (embedUrl && failed && !ready) {
+      return <div className="dsh-mneko-offline" role="alert" data-testid="dsh-mneko-frame-error">
+        <div className="dsh-mneko-offline-title">无法打开 Mneko</div>
+        <div className="dsh-mneko-offline-desc">请确认已更新并启动 Mneko 桌面版。</div>
+        <button type="button" className="dsh-mneko-btn-ghost" onClick={() => {
+          setRetry(n => n + 1)
+          onRetryDiscover?.()
+        }}>重新连接</button>
+      </div>
+    }
     if (!embedUrl) {
       return (
         <div className={`dsh-mneko-offline ${className || ''}`} style={style} data-testid="dsh-mneko-offline">
@@ -145,7 +182,8 @@ export const MnekoEmbedFrame = React.forwardRef<MnekoEmbedFrameHandle, MnekoEmbe
       )
     }
 
-    return (
+    return <>
+      {needsModel && modelOffer}
       <iframe
         ref={iframeRef}
         src={embedUrl}
@@ -155,6 +193,6 @@ export const MnekoEmbedFrame = React.forwardRef<MnekoEmbedFrameHandle, MnekoEmbe
         style={style}
         data-testid="dsh-mneko-iframe"
       />
-    )
+    </>
   },
 )

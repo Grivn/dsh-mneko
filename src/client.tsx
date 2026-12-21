@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { MnekoSettings, MnekoSettingsIcon } from './settings.tsx'
 import { MnekoMark } from './mark.tsx'
 import { MnekoEmbedFrame, type MnekoEmbedFrameHandle } from './embed-frame.tsx'
-import { MNEKO_PLUGIN_ID, MNEKO_RPC_CHANNEL, type MnekoClientStatus, type MnekoRpcResult } from './protocol.ts'
+import { MNEKO_PLUGIN_ID, MNEKO_RPC_CHANNEL, type MnekoClientStatus, type MnekoPreferenceKey, type MnekoRpcResult } from './protocol.ts'
 import clientCss from './client.css'
 
 export const inject = ['slots', 'connection']
@@ -40,6 +41,7 @@ interface SessionListLike {
 }
 
 interface WorkspaceItemLike {
+  workspaceId?: string
   id?: string
   path?: string
 }
@@ -56,7 +58,9 @@ interface MnekoUiSnapshot {
   fullscreen: boolean
   hasOpened: boolean
   width: number
-  unseen: number
+  selection?: { viewId: string } | { pane: 'settings' | 'topics' }
+  saving?: MnekoPreferenceKey
+  preferenceError?: string
   status: MnekoClientStatus | null
   starting: boolean
   statusError?: string
@@ -143,19 +147,18 @@ function resolveActiveWorkspace(
   if (session?.cwd && session.cwd.trim()) return session.cwd.trim()
   const wsId = session?.workspaceId || workspaces?.recentWorkspaceId
   if (wsId && Array.isArray(workspaces?.items)) {
-    const found = workspaces.items.find(item => item?.id === wsId)
+    const found = workspaces.items.find(item => (item?.workspaceId ?? item?.id) === wsId)
     if (found?.path && found.path.trim()) return found.path.trim()
   }
   return undefined
 }
 
-class MnekoUiController {
+export class MnekoUiController {
   private state: MnekoUiSnapshot = {
     open: false,
     fullscreen: false,
     hasOpened: false,
     width: readStoredWidth(),
-    unseen: 0,
     status: null,
     starting: false,
   }
@@ -165,6 +168,11 @@ class MnekoUiController {
   private disposed = false
 
   constructor(private readonly rpc: ClientRpcHandle) {}
+
+  useHostModel = async (confirm: boolean): Promise<boolean> => {
+    const reply = await this.rpc.call(MNEKO_RPC_CHANNEL, confirm ? 'use-deepseek' : 'model-offer', confirm ? { confirmed: true } : {})
+    return reply.ok && reply.value === true
+  }
 
   getSnapshot = (): MnekoUiSnapshot => this.state
 
@@ -186,10 +194,34 @@ class MnekoUiController {
     }
   }
 
-  open = (): void => {
-    this.update({ open: true, hasOpened: true })
-    if (!this.state.status?.online) {
-      void this.refresh()
+  open = (viewId?: string): void => {
+    if (this.state.status?.preferences?.enabled === false) return
+    this.update({ open: true, hasOpened: true, selection: viewId ? { viewId } : undefined })
+    void this.refresh(true)
+  }
+
+  openPage = (pane: 'settings' | 'topics'): void => {
+    if (this.state.status?.preferences?.enabled === false) return
+    this.update({ open: true, hasOpened: true, fullscreen: false, selection: { pane } })
+    void this.refresh(true)
+  }
+
+  change = async (key: MnekoPreferenceKey, value: boolean): Promise<void> => {
+    const current = this.state.status?.preferences
+    if (this.disposed || !current?.writable || this.state.saving || current[key] === value) return
+    this.update({ saving: key, preferenceError: undefined })
+    try {
+      // Profile reconciliation may replace the RPC handler. Confirm the new
+      // value from the active Host even if the retiring handler disconnected.
+      await this.rpc.call(MNEKO_RPC_CHANNEL, 'set-preference', { key, value }).catch(() => undefined)
+      if (this.disposed) return
+      await this.refreshInFlight
+      await this.refresh()
+      if (this.state.status?.preferences?.[key] !== value) {
+        this.update({ preferenceError: '设置未生效，请重新检测后再试。' })
+      }
+    } finally {
+      if (!this.disposed) this.update({ saving: undefined })
     }
   }
 
@@ -201,12 +233,6 @@ class MnekoUiController {
     this.update({ fullscreen, ...(fullscreen ? { open: true, hasOpened: true } : {}) })
   }
 
-  setUnseen = (count: number): void => {
-    const safe = Math.max(0, Math.floor(count))
-    if (safe === this.state.unseen) return
-    this.update({ unseen: safe })
-  }
-
   setWidth = (px: number): void => {
     const clamped = clampWidth(px)
     if (clamped === this.state.width) return
@@ -216,17 +242,20 @@ class MnekoUiController {
     } catch {}
   }
 
-  refresh = async (): Promise<void> => {
+  refresh = async (connect = false): Promise<void> => {
     if (this.disposed) return
     if (this.refreshInFlight) return this.refreshInFlight
     const task = (async () => {
       try {
         const theme = isDarkThemeActive() ? 'dark' : 'light'
-        const res = await this.rpc.call(MNEKO_RPC_CHANNEL, 'discover', { theme })
+        const res = await this.rpc.call(MNEKO_RPC_CHANNEL, connect ? 'connect' : 'discover', { theme })
         if (this.disposed) return
         if (res.ok && res.value && typeof res.value === 'object') {
           const status = res.value as MnekoClientStatus
-          this.update({ status, statusError: status.error })
+          const disabled = status.preferences?.enabled === false
+          this.update({ status, statusError: status.error,
+            ...(disabled ? { open: false, hasOpened: false, fullscreen: false, selection: undefined } : {}),
+          })
         } else if (!res.ok) {
           this.update({ statusError: res.error?.message || '无法连接 DSH Mneko 宿主通道' })
         }
@@ -273,10 +302,10 @@ class MnekoUiController {
   }
 
   startBackgroundProbe(): () => void {
-    void this.refresh()
+    void this.refresh(true)
     this.pollTimer = setInterval(() => {
       if (this.disposed) return
-      if (!this.state.status?.online) {
+      if (!this.state.status?.online && this.state.status?.preferences?.enabled !== false) {
         void this.refresh()
       }
     }, 15000)
@@ -290,6 +319,34 @@ class MnekoUiController {
   }
 }
 
+function HostModelOffer({ controller }: { controller: MnekoUiController }) {
+  const [state, setState] = useState<'hidden' | 'offer' | 'saving' | 'failed'>('hidden')
+  useEffect(() => {
+    let live = true
+    void controller.useHostModel(false).then(offer => {
+      if (live && offer) setState('offer')
+    }).catch(() => {})
+    return () => { live = false }
+  }, [controller])
+  if (state === 'hidden') return null
+  const save = async () => {
+    setState('saving')
+    const ok = await controller.useHostModel(true).catch(() => false)
+    setState(ok ? 'hidden' : 'failed')
+  }
+  return <div className="dsh-mneko-model-offer" data-testid="dsh-mneko-model-offer">
+    <strong>用 DSH 的 DeepSeek API Key 整理主题</strong>
+    <div>确认后将密钥复制到本机 Mneko。整理已授权的对话会使用 DeepSeek 额度，可在模型设置中移除。</div>
+    {state === 'failed' && <div role="alert">未能确认结果，请在模型设置里核对。</div>}
+    <div className="dsh-mneko-offline-actions">
+      <button type="button" className="dsh-mneko-btn-primary" disabled={state === 'saving'} onClick={() => void save()}>
+        {state === 'saving' ? '正在配置…' : '确认使用'}
+      </button>
+      <button type="button" className="dsh-mneko-btn-ghost" disabled={state === 'saving'} onClick={() => setState('hidden')}>暂不使用</button>
+    </div>
+  </div>
+}
+
 function MnekoSidebarFooterAction({
   wide,
   controller,
@@ -298,8 +355,9 @@ function MnekoSidebarFooterAction({
   controller: MnekoUiController
 }) {
   const snap = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot)
+  if (snap.status?.preferences?.enabled === false) return null
   const online = Boolean(snap.status?.online)
-  const label = snap.unseen > 0 ? `Mneko (${snap.unseen} 条新动态)` : online ? 'Mneko（已连接）' : 'Mneko'
+  const label = online ? 'Mneko（已连接）' : 'Mneko'
 
   return (
     <button
@@ -313,18 +371,12 @@ function MnekoSidebarFooterAction({
     >
       <span className="dsh-mneko-footer-icon">
         <MnekoMark size={18} />
-        {!wide && (online || snap.unseen > 0) ? (
-          <span className={`dsh-mneko-rail-dot ${snap.unseen > 0 ? 'is-unseen' : ''}`} />
-        ) : null}
+        {!wide && online && <span className="dsh-mneko-rail-dot" />}
       </span>
       {wide ? (
         <>
           <span className="dsh-mneko-footer-label">Mneko</span>
-          {snap.unseen > 0 ? (
-            <span className="dsh-mneko-badge">{snap.unseen > 99 ? '99+' : snap.unseen}</span>
-          ) : (
-            <span className={`dsh-mneko-status-dot ${online ? 'is-online' : ''}`} />
-          )}
+          <span className={`dsh-mneko-status-dot ${online ? 'is-online' : ''}`} />
         </>
       ) : null}
     </button>
@@ -333,6 +385,7 @@ function MnekoSidebarFooterAction({
 
 function MnekoHeaderUtility({ controller }: { controller: MnekoUiController }) {
   const snap = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot)
+  if (snap.status?.preferences?.enabled === false) return null
   const online = Boolean(snap.status?.online)
 
   return (
@@ -347,9 +400,6 @@ function MnekoHeaderUtility({ controller }: { controller: MnekoUiController }) {
     >
       <span className={`dsh-mneko-status-dot ${online ? 'is-online' : ''}`} />
       <MnekoMark size={19} />
-      {snap.unseen > 0 ? (
-        <span className="dsh-mneko-badge">{snap.unseen > 99 ? '99+' : snap.unseen}</span>
-      ) : null}
     </button>
   )
 }
@@ -404,6 +454,7 @@ function MnekoOverlaySurface({
   }, [snap.open, snap.fullscreen, snap.width, dragging])
 
   useEffect(() => {
+    if (snap.status?.preferences?.enabled === false) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && snap.open && snap.fullscreen) {
         e.preventDefault()
@@ -417,7 +468,7 @@ function MnekoOverlaySurface({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [snap.open, snap.fullscreen, exitFullscreen, controller])
+  }, [snap.open, snap.fullscreen, exitFullscreen, controller, snap.status?.preferences?.enabled])
 
   const onResizeStart = useCallback((ev: React.PointerEvent<HTMLDivElement>) => {
     if (snap.fullscreen) return
@@ -440,8 +491,7 @@ function MnekoOverlaySurface({
     window.addEventListener('pointercancel', onEnd)
   }, [snap.fullscreen, controller])
 
-  const shouldMountFrame = snap.open || snap.hasOpened || Boolean(snap.status?.online)
-  if (!shouldMountFrame) return null
+  if ((!snap.open && !snap.hasOpened) || snap.status?.preferences?.enabled === false) return null
 
   const embedUrl = snap.status?.online ? (snap.status.embedUrl ?? null) : null
 
@@ -459,10 +509,10 @@ function MnekoOverlaySurface({
         <button
           type="button"
           className="dsh-mneko-edge-close"
-          style={{ right: `${snap.width + 8}px` }}
+          style={{ right: `min(${snap.width + 8}px, 100vw - 34px)` }}
           onClick={controller.close}
-          title="收起 Mneko 面板"
-          aria-label="收起 Mneko 面板"
+          title="关闭 Mneko 面板"
+          aria-label="关闭 Mneko 面板"
           data-testid="dsh-mneko-close-btn"
         >
           <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
@@ -494,17 +544,18 @@ function MnekoOverlaySurface({
           {dragging ? <div className="dsh-mneko-drag-shield" /> : null}
           <MnekoEmbedFrame
             ref={frameRef}
+            modelOffer={<HostModelOffer controller={controller} />}
             embedUrl={embedUrl}
             dark={theme.dark}
             themeVars={theme.vars}
+            selection={snap.selection}
             workspace={activeWorkspace}
             canAutoStart={Boolean(snap.status?.canAutoStart)}
             starting={snap.starting}
             statusError={snap.statusError}
             onStartLocal={controller.startLocal}
-            onRetryDiscover={controller.refresh}
+            onRetryDiscover={() => void controller.refresh(true)}
             onFullscreenChange={controller.setFullscreen}
-            onUnseenCountChange={controller.setUnseen}
           />
         </div>
       </aside>
@@ -533,9 +584,12 @@ function MnekoConversationTab({
   )
   const embedUrl = snap.status?.online ? (snap.status.embedUrl ?? null) : null
 
+  useEffect(() => { void controller.refresh(true) }, [controller])
+
   return (
     <div className="dsh-mneko-tab-view" data-testid="dsh-mneko-conv-tab">
       <MnekoEmbedFrame
+        modelOffer={<HostModelOffer controller={controller} />}
         embedUrl={embedUrl}
         dark={theme.dark}
         themeVars={theme.vars}
@@ -544,8 +598,7 @@ function MnekoConversationTab({
         starting={snap.starting}
         statusError={snap.statusError}
         onStartLocal={controller.startLocal}
-        onRetryDiscover={controller.refresh}
-        onUnseenCountChange={controller.setUnseen}
+        onRetryDiscover={() => void controller.refresh(true)}
       />
     </div>
   )
@@ -572,6 +625,17 @@ export function apply(ctx: DshClientContextLike): void {
 
   const controller = new MnekoUiController(ctx.connection.rpc)
   ctx.effect(() => controller.startBackgroundProbe(), 'dsh-mneko: runtime discovery')
+  ctx.effect(() => {
+    const onOpen = (event: Event) => {
+      if (controller.getSnapshot().status?.preferences?.enabled === false) return
+      const id = (event as CustomEvent).detail?.viewId
+      if (id != null && (typeof id !== 'string' || !id || id.length > 512)) return
+      controller.open(id)
+      event.preventDefault()
+    }
+    window.addEventListener('dsh-mneko:open', onOpen)
+    return () => window.removeEventListener('dsh-mneko:open', onOpen)
+  }, 'dsh-mneko: open topic from Mnemon')
   ctx.on('connection/reset', () => {
     void controller.refresh()
   })
@@ -612,16 +676,30 @@ export function apply(ctx: DshClientContextLike): void {
     ),
   )
 
-  ctx.slots.inject('conversation.view', () =>
-    ctx.slots.register(
-      {
-        name: 'conversation.view',
-        id: 'mneko',
-        order: 30,
-        label: () => 'Mneko',
-        inject: () => ({ controller }),
-      },
-      MnekoConversationTab,
-    ),
-  )
+  ctx.slots.inject('settings.section', () => ctx.slots.register({
+    name: 'settings.section', id: 'mneko', order: 30, label: () => 'Mneko', inject: () => ({ controller }),
+  }, MnekoSettings))
+  ctx.slots.inject('settings.section.icon', () => ctx.slots.register({
+    name: 'settings.section.icon', id: 'mneko',
+  }, MnekoSettingsIcon))
+
+  // Removing the slot also removes its tab label. Returning null from the
+  // component alone would leave a blank, selectable tab in the view switcher.
+  ctx.slots.inject('conversation.view', () => {
+    let remove: (() => void) | undefined
+    const sync = () => {
+      const status = controller.getSnapshot().status
+      if (status?.showConversationTab && status.preferences?.enabled !== false) {
+        remove ??= ctx.slots.register({
+          name: 'conversation.view', id: 'mneko', order: 30, label: () => 'Mneko', inject: () => ({ controller }),
+        }, MnekoConversationTab)
+      } else if (remove) {
+        remove()
+        remove = undefined
+      }
+    }
+    const off = controller.subscribe(sync)
+    sync()
+    return () => { off(); remove?.() }
+  })
 }

@@ -3,6 +3,8 @@ export const MNEKO_RPC_CHANNEL = '/mneko-rpc' as const
 export const MNEKO_EMBED_PROTOCOL = 'mneko:host:v1' as const
 
 export interface MnekoPluginConfig {
+  /** Connect this DSH profile. Disabling leaves the separate desktop app running. */
+  enabled: boolean
   /** Override path to Mneko runtime discovery file (defaults to ~/.mneko/runtime.json). */
   runtimeFile?: string
   /** Override path to compiled local mnekod binary for auto-start fallback. */
@@ -11,11 +13,11 @@ export interface MnekoPluginConfig {
   uiDir?: string
   /** Auto-start the locally installed compiled mnekod binary if offline. */
   autoStart: boolean
-  /** Inject OptMem progressive [MEM] context on DSH agent pre-step turns. */
+  /** Supply the View catalog once per root session. */
   injectMemory: boolean
-  /** Register thin local HTTP proxy tools (mneko_zoom, mneko_recall, mneko_invoke, mneko_workers). */
+  /** Register thin local HTTP proxy tools (mneko_zoom, mneko_recall). */
   registerTools: boolean
-  /** Add concise OptMem routing guidance into DSH system prompt when Mneko is online. */
+  /** Include the history trust boundary in the DSH system prompt. */
   routingGuidance: boolean
   /** Register an additive Mneko view tab inside the conversation view ring. */
   showConversationTab: boolean
@@ -24,6 +26,7 @@ export interface MnekoPluginConfig {
 }
 
 export const DEFAULT_MNEKO_CONFIG: MnekoPluginConfig = {
+  enabled: true,
   autoStart: true,
   injectMemory: true,
   registerTools: true,
@@ -37,6 +40,7 @@ export function resolveMnekoConfig(raw?: Partial<MnekoPluginConfig>): MnekoPlugi
     ...(raw?.runtimeFile?.trim() ? { runtimeFile: raw.runtimeFile.trim() } : {}),
     ...(raw?.binaryPath?.trim() ? { binaryPath: raw.binaryPath.trim() } : {}),
     ...(raw?.uiDir?.trim() ? { uiDir: raw.uiDir.trim() } : {}),
+    enabled: raw?.enabled ?? DEFAULT_MNEKO_CONFIG.enabled,
     autoStart: raw?.autoStart ?? DEFAULT_MNEKO_CONFIG.autoStart,
     injectMemory: raw?.injectMemory ?? DEFAULT_MNEKO_CONFIG.injectMemory,
     registerTools: raw?.registerTools ?? DEFAULT_MNEKO_CONFIG.registerTools,
@@ -60,6 +64,8 @@ export interface MnekoRuntimeDiscovery {
 }
 
 export interface MnekoDiscoveredEndpoint {
+  managedReadWrite?: boolean
+  binding?: { windowId: string; cwd: string; suppliedWake: boolean }
   online: boolean
   version?: string
   apiUrl?: string
@@ -70,7 +76,11 @@ export interface MnekoDiscoveredEndpoint {
   managed?: boolean
 }
 
+export type MnekoPreferenceKey = 'enabled' | 'autoStart' | 'injectMemory' | 'showConversationTab'
+export type MnekoPreferences = Pick<MnekoPluginConfig, MnekoPreferenceKey> & { writable: boolean }
+
 export interface MnekoClientStatus {
+  preferences?: MnekoPreferences
   online: boolean
   version?: string
   embedUrl?: string

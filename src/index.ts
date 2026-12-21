@@ -1,3 +1,5 @@
+import { profilePreferences } from './preferences.ts'
+import { topicIndex } from './topics.ts'
 import { attachMnekoAgentLifecycle, registerMnekoRoutingGuidance, registerMnekoTools, type DshHostContextLike } from './agent.ts'
 import {
   MNEKO_PLUGIN_ID,
@@ -6,7 +8,7 @@ import {
   type MnekoPluginConfig,
   type MnekoRpcResult,
 } from './protocol.ts'
-import { MnekoRuntimeManager } from './runtime.ts'
+import { MnekoRuntimeManager, callMnekoApi } from './runtime.ts'
 
 export {
   MNEKO_EMBED_PROTOCOL,
@@ -28,6 +30,8 @@ export {
   defaultMnekoRuntimeFile,
   discoverLocalMneko,
   findLocalMnekoBinary,
+  standalonePaths,
+  hasRunningMneko,
   MnekoRuntimeManager,
 } from './runtime.ts'
 
@@ -55,14 +59,73 @@ function parseTheme(payload: unknown): 'light' | 'dark' | undefined {
   return theme === 'dark' || theme === 'light' ? theme : undefined
 }
 
-export function createMnekoRpcHandler(runtime: MnekoRuntimeManager) {
+interface HostCredentials {
+  describe(name: string): Promise<{ configured: boolean }>
+  resolve(name: string): Promise<{ value: string } | undefined>
+}
+
+// The web client sees a yes/no offer only. Resolve a single fixed credential
+// in the DSH host only on confirmation, never for agent tools or worker bindings.
+async function hostModelSetup(runtime: MnekoRuntimeManager, getCredentials: () => HostCredentials | undefined, confirm: boolean) {
+  if (runtime.worker) return false
+  const ep = await runtime.discover()
+  if (!ep.online || !ep.token || !ep.apiUrl || !/^http:\/\/127\.0\.0\.1:\d+$/.test(ep.apiUrl)) return false
+  const creds = getCredentials()
+  if (!creds || !(await creds.describe('DEEPSEEK_API_KEY')).configured) return false
+  const current = await callMnekoApi<{canSetupDeepSeek?: boolean; llmReady?: boolean}>(ep, 'state', {}, { method: 'GET' })
+  if (current.canSetupDeepSeek !== true || current.llmReady !== false) return false
+  if (!confirm) return true
+  const key = (await creds.resolve('DEEPSEEK_API_KEY'))?.value?.trim()
+  if (!key) return false
+  const result = await callMnekoApi<{llmReady?: boolean; snapshot?: {llmReady?: boolean}}>(
+    ep, 'sources', { action: 'setup_deepseek', llmApiKey: key }, { timeoutMs: 45000 },
+  )
+  return (result.snapshot ?? result).llmReady === true
+}
+
+export function createMnekoRpcHandler(runtime: MnekoRuntimeManager, getCredentials: () => HostCredentials | undefined = () => undefined, preferences?: ReturnType<typeof profilePreferences>) {
   return async (endpoint: string, payload: unknown): Promise<MnekoRpcResult<unknown>> => {
     const clean = endpoint.replace(/^\/+/, '')
     const theme = parseTheme(payload)
+    const prefs = runtime.worker ? undefined : preferences?.read()
+    if (clean === 'set-preference') {
+      if (!prefs?.writable || !preferences) return { ok: false, error: { code: 'unavailable', message: '此配置暂不支持修改。' } }
+      try {
+        await preferences.change(payload)
+        return { ok: true, value: true }
+      } catch {
+        return { ok: false, error: { code: 'edit-failed', message: '未能更新设置，请刷新后重试。' } }
+      }
+    }
+    if (prefs && !prefs.enabled) {
+      if (clean === 'status' || clean === 'discover' || clean === 'connect') {
+        return { ok: true, value: { online: false, canAutoStart: false, managed: false, runtimeFile: '', showConversationTab: false, preferences: prefs } }
+      }
+      return { ok: false, error: { code: 'disabled', message: '已在 DSH 设置中关闭 Mneko。' } }
+    }
+    if (clean === 'topics') {
+      try {
+        return { ok: true, value: await topicIndex(runtime, payload) }
+      } catch {
+        return { ok: false, error: { code: 'topics-unavailable', message: '无法读取本机主题。' } }
+      }
+    }
+    if (clean === 'model-offer' || clean === 'use-deepseek') {
+      const consent = clean === 'use-deepseek'
+      if (consent && (payload as { confirmed?: boolean } | null)?.confirmed !== true) {
+        return { ok: false, error: { code: 'confirmation-required', message: '请先确认使用 DSH 的 DeepSeek API Key。' } }
+      }
+      // Do not propagate errors containing credentials or upstream response bodies.
+      const ok = await hostModelSetup(runtime, getCredentials, consent).catch(() => false)
+      return consent && !ok
+        ? { ok: false, error: { code: 'setup-unavailable', message: '未能确认配置结果，请在 Mneko 模型设置里核对。' } }
+        : { ok: true, value: ok }
+    }
     try {
-      if (clean === 'status' || clean === 'discover') {
+      if (clean === 'status' || clean === 'discover' || clean === 'connect') {
+        if (clean === 'connect') await runtime.ensureOnline({ theme })
         const status = await runtime.status(theme)
-        return { ok: true, value: status }
+        return { ok: true, value: { ...status, preferences: prefs } }
       }
       if (clean === 'start') {
         const ep = await runtime.ensureOnline({ theme, forceStart: true })
@@ -71,6 +134,7 @@ export function createMnekoRpcHandler(runtime: MnekoRuntimeManager) {
           ok: true,
           value: {
             ...status,
+            preferences: prefs,
             online: ep.online || status.online,
             ...(ep.embedUrl ? { embedUrl: ep.embedUrl } : {}),
             ...(!ep.online && !status.online
@@ -99,6 +163,7 @@ export function apply(rawCtx: unknown, rawConfig: Partial<MnekoPluginConfig> = {
   const ctx = rawCtx as CordisHostContext
   const config = resolveMnekoConfig(rawConfig)
   const runtime = new MnekoRuntimeManager(config)
+  const preferences = profilePreferences(ctx, config)
 
   const cleanup = () => {
     runtime.dispose()
@@ -110,13 +175,14 @@ export function apply(rawCtx: unknown, rawConfig: Partial<MnekoPluginConfig> = {
   }
 
   const mountRpc = (targetCtx: CordisHostContext) => {
+    if (runtime.worker) return
     const webServer = targetCtx.get?.('webServer')
     const scopedCtx = webServer !== undefined && typeof targetCtx.extend === 'function'
       ? targetCtx.extend({ webServer })
       : targetCtx
     const conn = scopedCtx.connection ?? scopedCtx.get?.('connection')
     if (!conn?.rpc || typeof conn.rpc.handle !== 'function') return
-    const disposeRpc = conn.rpc.handle(MNEKO_RPC_CHANNEL, createMnekoRpcHandler(runtime), {
+    const disposeRpc = conn.rpc.handle(MNEKO_RPC_CHANNEL, createMnekoRpcHandler(runtime, () => targetCtx.get('credentials'), preferences), {
       authority: 'loopback',
     })
     if (typeof targetCtx.effect === 'function') {
@@ -134,7 +200,10 @@ export function apply(rawCtx: unknown, rawConfig: Partial<MnekoPluginConfig> = {
     mountRpc(ctx)
   }
 
-  if (config.injectMemory) {
+  // Retain only the settings RPC when disabled. No agent hooks, tools or guidance.
+  if (!config.enabled) return
+
+  if (config.injectMemory && !runtime.worker?.binding?.suppliedWake && runtime.worker?.online !== false) {
     const mountLifecycle = (targetCtx: CordisHostContext) => {
       const disposeLifecycle = attachMnekoAgentLifecycle(targetCtx, runtime, config)
       if (typeof targetCtx.effect === 'function') {
