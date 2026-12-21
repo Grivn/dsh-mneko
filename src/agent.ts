@@ -81,14 +81,14 @@ function isMnekoMessageSource(source: unknown): boolean {
     || (kind === 'plugin' && plugin === MNEKO_PLUGIN_ID)
 }
 
-function createWakeMessage(text: string): DshUserMessageLike {
+function createWakeMessage(text: string, form: 'wake-session' | 'wake-delta' = 'wake-session'): DshUserMessageLike {
   return {
     id: randomUUID(),
     role: 'user',
     content: [{ type: 'text', text }],
     source: {
       kind: MNEKO_PLUGIN_ID,
-      form: 'wake-session',
+      form,
     },
   }
 }
@@ -138,6 +138,7 @@ interface WakeApiResponse {
   inject?: boolean
   text?: string
   mode?: string
+  managedReadWrite?: boolean
   deliveredTasks?: unknown[]
 }
 
@@ -149,7 +150,7 @@ export function attachMnekoAgentLifecycle(
   const disposers = new Map<DshAgentLike, () => void>()
   const installAgent = (agent: DshAgentLike): void => {
     if (!agent?.ctx || disposers.has(agent) || isSubagent(agent)) return
-    let session = { awake: false, loading: false }
+    let session = { awake: false, loading: false, managed: false }
     const stopEnd = agent.ctx.on('session/event', (origin: unknown, event: {type: string; data?: {turn?: number; reason?: {kind?: string}}}) => {
       if (origin !== agent.session || event.type !== 'turn/end') return
       const active = readingTurns.get(agent)
@@ -167,7 +168,7 @@ export function attachMnekoAgentLifecycle(
       }).catch(() => { /* an unconfirmed turn remains read-only */ })
     })
     const stopSessionStart = agent.ctx.on('agent/session-start', () => {
-      session = { awake: false, loading: false }
+      session = { awake: false, loading: false, managed: false }
       readingTurns.delete(agent)
     })
 
@@ -187,15 +188,44 @@ export function attachMnekoAgentLifecycle(
         }
         trackTurn()
         const current = session
-        if (current.awake || current.loading || isSubagent(agent)) return decision
+        if (current.loading || isSubagent(agent)) return decision
+        if (!current.awake && (hasWake(decision.messages) || hasWake(agent.session?.deriveMessages?.() ?? []))) {
+          current.awake = true
+        }
+        if (current.awake) {
+          if (runtime.worker || !config.injectMemory) return decision
+          current.loading = true
+          try {
+            const ep = await runtime.forTurn()
+            if (!ep.online || !ep.apiUrl || (!current.managed && !ep.managedReadWrite) || payload.signal?.aborted || current !== session) return decision
+            current.managed = true
+            const cwd = agentCwd(agent)
+            const delta = await callMnekoApi<WakeApiResponse>(
+              ep,
+              'reading-delta',
+              {
+                windowId: agent.id,
+                sessionId: agent.id,
+                ...(cwd ? { cwd } : {}),
+                agentKind: 'dsh',
+              },
+              { caller: 'agent', timeoutMs: Math.min(1500, config.timeoutMs), signal: payload.signal },
+            )
+            if (payload.signal?.aborted || current !== session) return decision
+            const text = delta.text?.trim()
+            if (!delta.inject || !text) return decision
+            return { ...decision, messages: [...decision.messages, createWakeMessage(text, 'wake-delta')] }
+          } catch {
+            return decision
+          } finally {
+            current.loading = false
+          }
+        }
         current.loading = true
         try {
-          if (hasWake(decision.messages) || hasWake(agent.session?.deriveMessages?.() ?? [])) {
-            current.awake = true
-            return decision
-          }
           const ep = await runtime.forTurn()
           if (!ep.online || !ep.apiUrl || payload.signal?.aborted || current !== session) return decision
+          if (ep.managedReadWrite) current.managed = true
           const cwd = agentCwd(agent)
           const wake = await callMnekoApi<WakeApiResponse>(
             ep,
@@ -211,6 +241,7 @@ export function attachMnekoAgentLifecycle(
             { caller: 'agent', timeoutMs: Math.min(2500, config.timeoutMs), signal: payload.signal },
           )
           if (payload.signal?.aborted || current !== session) return decision
+          if (wake.managedReadWrite) current.managed = true
           current.awake = true
           // Older services may mix task receipts into the initial catalog.
           if ((wake.mode && wake.mode !== 'session' && wake.mode !== 'empty') || wake.deliveredTasks?.length) return decision
@@ -227,7 +258,7 @@ export function attachMnekoAgentLifecycle(
     )
 
     disposers.set(agent, () => {
-      session = { awake: true, loading: false }
+      session = { awake: true, loading: false, managed: false }
       readingTurns.delete(agent)
       stopEnd()
       stopPreStep()

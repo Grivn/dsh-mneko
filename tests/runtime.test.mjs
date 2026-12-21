@@ -22,6 +22,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 async function startMockMnekod(managedReadWrite = false) {
   const calls = []
   const updates = []
+  const deltas = []
   const model = { canSetupDeepSeek: true, llmReady: false }
   const token = 'test-token-123'
   const server = http.createServer(async (req, res) => {
@@ -82,6 +83,16 @@ async function startMockMnekod(managedReadWrite = false) {
       }))
       return
     }
+    if (req.method === 'POST' && req.url === '/api/v1/reading-delta' && managedReadWrite) {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(deltas.shift() ?? {
+        windowId: body.windowId,
+        inject: false,
+        mode: 'noop',
+        text: '',
+      }))
+      return
+    }
     if (req.method === 'POST' && req.url === '/api/v1/reading-end' && managedReadWrite) {
       res.end(JSON.stringify({ ok: true }))
       return
@@ -124,6 +135,7 @@ async function startMockMnekod(managedReadWrite = false) {
     runtimeFile,
     calls,
     updates,
+    deltas,
     async close() {
       await new Promise(resolve => server.close(resolve))
       await fs.rm(tmpDir, { recursive: true, force: true })
@@ -670,4 +682,45 @@ test('managed readings close once per user turn, even after resume, and cancel w
     }
     assert.deepEqual(calls('reading-end').map(x=>[x.turnId,x.completed]),[['m1',true],['m2',false]])
   } finally { await host.close() }
+})
+
+test('already-awake managed sessions stay silent when unchanged and inject one-line delta hint on external memory updates', async () => {
+  const host = await startMockMnekod(true)
+  const hooks = new Map()
+  const agent = {
+    id: 'delta-session',
+    session: { header: { cwd: '/tmp/workspace' } },
+    ctx: { on(name, fn) { hooks.set(name, fn); return () => hooks.delete(name) } },
+  }
+  try {
+    apply({ on() {}, effect(fn) { fn() }, get() {}, agents: { roots: () => [agent] }, tools: { register() {} } }, { runtimeFile: host.runtimeFile, autoStart: false })
+    const enter = turn => {
+      const messages = [{ id: 'u' + turn, role: 'user', content: [{ type: 'text', text: 'q' + turn }], source: { kind: 'user' } }]
+      return hooks.get('agent/pre-step')({ step: 1, turn, messages, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages }))
+    }
+    const t1 = await enter(1)
+    assert.equal(t1.messages.length, 2)
+    assert.equal(t1.messages[1].source.form, 'wake-session')
+
+    const t2 = await enter(2)
+    assert.equal(t2.messages.length, 1)
+
+    host.deltas.push({
+      windowId: 'delta-session',
+      inject: true,
+      mode: 'delta',
+      text: '[Mneko] New conversation history arrived outside this session; re-check with mneko_recall or mneko_zoom before relying on earlier details.',
+    })
+    const t3 = await enter(3)
+    assert.equal(t3.messages.length, 2)
+    assert.equal(t3.messages[1].source.form, 'wake-delta')
+    assert.match(t3.messages[1].content[0].text, /^\[Mneko\] New conversation history arrived outside this session/)
+
+    const t4 = await enter(4)
+    assert.equal(t4.messages.length, 1)
+    assert.equal(host.calls.filter(c => c.url.endsWith('/wake')).length, 1)
+    assert.equal(host.calls.filter(c => c.url.endsWith('/reading-delta')).length, 3)
+  } finally {
+    await host.close()
+  }
 })
