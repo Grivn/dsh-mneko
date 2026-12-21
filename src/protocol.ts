@@ -2,6 +2,19 @@ export const MNEKO_PLUGIN_ID = 'dsh-mneko' as const
 export const MNEKO_RPC_CHANNEL = '/mneko-rpc' as const
 export const MNEKO_EMBED_PROTOCOL = 'mneko:host:v1' as const
 
+export const DEFAULT_MNEKO_RUNTIME_VERSION = 'v0.1.0-alpha.1' as const
+
+export function defaultMnekoReleaseBaseUrl(
+  version: string = DEFAULT_MNEKO_RUNTIME_VERSION,
+): string {
+  return `https://github.com/mnemon-dev/mneko-release/releases/download/${version}`
+}
+
+export const DEFAULT_MNEKO_RELEASE_BASE_URL =
+  'https://github.com/mnemon-dev/mneko-release/releases/download/v0.1.0-alpha.1' as const
+export const MNEKO_DESKTOP_RELEASE_URL =
+  'https://github.com/mnemon-dev/mneko-release/releases' as const
+
 export interface MnekoPluginConfig {
   /** Connect this DSH profile. Disabling leaves the separate desktop app running. */
   enabled: boolean
@@ -19,7 +32,7 @@ export interface MnekoPluginConfig {
   registerTools: boolean
   /** Include the history trust boundary in the DSH system prompt. */
   routingGuidance: boolean
-  /** Register an additive Mneko view tab inside the conversation view ring. */
+  /** Retained for backward-compatible profile config parsing (ignored by UI). */
   showConversationTab: boolean
   /** Timeout in milliseconds for local mnekod HTTP requests. */
   timeoutMs: number
@@ -87,6 +100,10 @@ export interface MnekoClientStatus {
   userId?: string
   runtimeFile: string
   canAutoStart: boolean
+  canInstallRuntime: boolean
+  installingRuntime: boolean
+  releaseUrl: string
+  runtimeVersion: string
   managed: boolean
   showConversationTab: boolean
   error?: string

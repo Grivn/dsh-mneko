@@ -2,6 +2,9 @@ import { profilePreferences } from './preferences.ts'
 import { topicIndex } from './topics.ts'
 import { attachMnekoAgentLifecycle, registerMnekoRoutingGuidance, registerMnekoTools, type DshHostContextLike } from './agent.ts'
 import {
+  DEFAULT_MNEKO_RELEASE_BASE_URL,
+  DEFAULT_MNEKO_RUNTIME_VERSION,
+  MNEKO_DESKTOP_RELEASE_URL,
   MNEKO_PLUGIN_ID,
   MNEKO_RPC_CHANNEL,
   resolveMnekoConfig,
@@ -11,10 +14,14 @@ import {
 import { MnekoRuntimeManager, callMnekoApi } from './runtime.ts'
 
 export {
+  DEFAULT_MNEKO_CONFIG,
+  DEFAULT_MNEKO_RELEASE_BASE_URL,
+  DEFAULT_MNEKO_RUNTIME_VERSION,
+  MNEKO_DESKTOP_RELEASE_URL,
   MNEKO_EMBED_PROTOCOL,
   MNEKO_PLUGIN_ID,
   MNEKO_RPC_CHANNEL,
-  DEFAULT_MNEKO_CONFIG,
+  defaultMnekoReleaseBaseUrl,
   resolveMnekoConfig,
 } from './protocol.ts'
 export type {
@@ -24,6 +31,19 @@ export type {
   MnekoRpcResult,
   MnekoRuntimeDiscovery,
 } from './protocol.ts'
+export {
+  extractMnekoRuntimeTarGz,
+  installMnekoRuntime,
+  isMnekoRuntimeInstallSupported,
+  parseMnekoChecksums,
+  resolveMnekoReleaseBaseUrl,
+  resolveMnekoReleaseTarget,
+} from './installer.ts'
+export type {
+  InstalledMnekoRuntime,
+  InstallMnekoRuntimeOptions,
+  MnekoReleaseTarget,
+} from './installer.ts'
 export {
   buildMnekoEmbedUrl,
   callMnekoApi,
@@ -99,7 +119,21 @@ export function createMnekoRpcHandler(runtime: MnekoRuntimeManager, getCredentia
     }
     if (prefs && !prefs.enabled) {
       if (clean === 'status' || clean === 'discover' || clean === 'connect') {
-        return { ok: true, value: { online: false, canAutoStart: false, managed: false, runtimeFile: '', showConversationTab: false, preferences: prefs } }
+        return {
+          ok: true,
+          value: {
+            online: false,
+            canAutoStart: false,
+            canInstallRuntime: false,
+            installingRuntime: false,
+            releaseUrl: MNEKO_DESKTOP_RELEASE_URL,
+            runtimeVersion: DEFAULT_MNEKO_RUNTIME_VERSION,
+            managed: false,
+            runtimeFile: '',
+            showConversationTab: false,
+            preferences: prefs,
+          },
+        }
       }
       return { ok: false, error: { code: 'disabled', message: '已在 DSH 设置中关闭 Mneko。' } }
     }
@@ -121,23 +155,69 @@ export function createMnekoRpcHandler(runtime: MnekoRuntimeManager, getCredentia
         ? { ok: false, error: { code: 'setup-unavailable', message: '未能确认配置结果，请在 Mneko 模型设置里核对。' } }
         : { ok: true, value: ok }
     }
-    try {
-      if (clean === 'status' || clean === 'discover' || clean === 'connect') {
-        if (clean === 'connect') await runtime.ensureOnline({ theme })
-        const status = await runtime.status(theme)
-        return { ok: true, value: { ...status, preferences: prefs } }
+    if (clean === 'install-runtime') {
+      if (runtime.worker) {
+        return { ok: false, error: { code: 'unavailable', message: '工作进程不支持安装本机 Mneko 运行时。' } }
       }
-      if (clean === 'start') {
-        const ep = await runtime.ensureOnline({ theme, forceStart: true })
+      if (!payload || typeof payload !== 'object' || (payload as { confirmed?: unknown }).confirmed !== true) {
+        return {
+          ok: false,
+          error: { code: 'confirmation-required', message: '请先确认下载并安装本机 Mneko 运行时。' },
+        }
+      }
+      try {
+        const ep = await runtime.installRuntime({ theme })
         const status = await runtime.status(theme)
+        const online = ep.online || status.online
         return {
           ok: true,
           value: {
             ...status,
             preferences: prefs,
-            online: ep.online || status.online,
-            ...(ep.embedUrl ? { embedUrl: ep.embedUrl } : {}),
-            ...(!ep.online && !status.online
+            online,
+            canInstallRuntime: online ? false : status.canInstallRuntime,
+            ...(status.embedUrl ? { embedUrl: status.embedUrl } : ep.embedUrl ? { embedUrl: ep.embedUrl } : {}),
+            ...(!online
+              ? { error: '已安装本机 Mneko 运行时，但守护进程未能就绪，请检查 ~/.mneko 配置或重试启动。' }
+              : {}),
+          },
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          error: {
+            code: 'install-failed',
+            message: err instanceof Error ? err.message : String(err),
+          },
+        }
+      }
+    }
+    try {
+      if (clean === 'status' || clean === 'discover' || clean === 'connect') {
+        if (clean === 'connect') await runtime.ensureOnline({ theme })
+        const status = await runtime.status(theme)
+        return {
+          ok: true,
+          value: {
+            ...status,
+            canInstallRuntime: Boolean(status.canInstallRuntime && !runtime.worker),
+            preferences: prefs,
+          },
+        }
+      }
+      if (clean === 'start') {
+        const ep = await runtime.ensureOnline({ theme, forceStart: true })
+        const status = await runtime.status(theme)
+        const online = ep.online || status.online
+        return {
+          ok: true,
+          value: {
+            ...status,
+            preferences: prefs,
+            online,
+            canInstallRuntime: online ? false : Boolean(status.canInstallRuntime && !runtime.worker),
+            ...(status.embedUrl ? { embedUrl: status.embedUrl } : ep.embedUrl ? { embedUrl: ep.embedUrl } : {}),
+            ...(!online
               ? { error: status.canAutoStart ? '本地 Mneko 守护进程未能就绪，请检查 ~/.mneko 配置或直接打开 Mneko 桌面端。' : '未找到本地 Mneko 二进制，请先安装并运行 Mneko。' }
               : {}),
           },

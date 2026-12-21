@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import http from 'node:http'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import zlib from 'node:zlib'
 import {
+  DEFAULT_MNEKO_RELEASE_BASE_URL,
+  DEFAULT_MNEKO_RUNTIME_VERSION,
+  MNEKO_DESKTOP_RELEASE_URL,
   MNEKO_EMBED_PROTOCOL,
   MNEKO_PLUGIN_ID,
   MNEKO_RPC_CHANNEL,
@@ -14,7 +20,11 @@ import {
   buildMnekoEmbedUrl,
   createMnekoRpcHandler,
   discoverLocalMneko,
+  extractMnekoRuntimeTarGz,
+  installMnekoRuntime,
   resolveMnekoConfig,
+  resolveMnekoReleaseBaseUrl,
+  resolveMnekoReleaseTarget,
 } from '../lib/index.js'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -613,9 +623,13 @@ test('disabled profile keeps only settings, with no panel, network, tools, guida
     assert.equal(value.online, false)
     assert.equal(value.showConversationTab, false)
     assert.equal(value.canAutoStart, false)
+    assert.equal(value.canInstallRuntime, false)
+    assert.equal(value.installingRuntime, false)
+    assert.equal(value.releaseUrl, MNEKO_DESKTOP_RELEASE_URL)
+    assert.equal(value.runtimeVersion, DEFAULT_MNEKO_RUNTIME_VERSION)
     assert.deepEqual(value.preferences, { enabled: false, writable: true, injectMemory: true, autoStart: true, showConversationTab: true })
   }
-  for (const op of ['start', 'topics', 'model-offer', 'use-deepseek']) {
+  for (const op of ['start', 'install-runtime', 'topics', 'model-offer', 'use-deepseek']) {
     assert.equal((await host.rpc(op, { confirmed: true })).error.code, 'disabled')
   }
   assert.equal((await host.rpc('set-preference', { key: 'enabled', value: true })).ok, true)
@@ -723,4 +737,686 @@ test('already-awake managed sessions stay silent when unchanged and inject one-l
   } finally {
     await host.close()
   }
+})
+
+function buildTarHeader({ name, mode = 0o755, size = 0, typeflag = '0', linkname = '', prefix = '' }) {
+  const block = Buffer.alloc(512, 0)
+  block.write(name, 0, Math.min(100, Buffer.byteLength(name)), 'utf8')
+  block.write(mode.toString(8).padStart(7, '0') + '\0', 100, 8, 'ascii')
+  block.write('0000000\0', 108, 8, 'ascii')
+  block.write('0000000\0', 116, 8, 'ascii')
+  block.write(size.toString(8).padStart(11, '0') + '\0', 124, 12, 'ascii')
+  block.write('14700000000\0', 136, 12, 'ascii')
+  block.fill(0x20, 148, 156)
+  block[156] = typeflag === '\0' ? 0 : typeflag.charCodeAt(0)
+  if (linkname) block.write(linkname, 157, Math.min(100, Buffer.byteLength(linkname)), 'utf8')
+  block.write('ustar\0', 257, 6, 'ascii')
+  block.write('00', 263, 2, 'ascii')
+  if (prefix) block.write(prefix, 345, Math.min(155, Buffer.byteLength(prefix)), 'utf8')
+  let sum = 0
+  for (let i = 0; i < 512; i++) sum += block[i]
+  block.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'ascii')
+  return block
+}
+
+function buildPaxPayload(records) {
+  const parts = []
+  for (const [k, v] of Object.entries(records)) {
+    const body = `${k}=${v}\n`
+    const bodyBytes = Buffer.byteLength(body, 'utf8')
+    let len = String(bodyBytes + 3).length + 1 + bodyBytes
+    while (String(len).length + 1 + bodyBytes !== len) {
+      len = String(len).length + 1 + bodyBytes
+    }
+    parts.push(Buffer.from(`${len} ${body}`, 'utf8'))
+  }
+  return Buffer.concat(parts)
+}
+
+function buildTarGz(entries) {
+  const chunks = []
+  for (const entry of entries) {
+    if (entry.pax) {
+      const paxBuf = buildPaxPayload(entry.pax)
+      chunks.push(buildTarHeader({
+        name: 'PaxHeaders.0/entry',
+        mode: 0o644,
+        size: paxBuf.length,
+        typeflag: entry.paxGlobal ? 'g' : 'x',
+      }))
+      chunks.push(paxBuf)
+      const rem = paxBuf.length % 512
+      if (rem !== 0) chunks.push(Buffer.alloc(512 - rem, 0))
+    }
+    const content = entry.content ? Buffer.from(entry.content) : Buffer.alloc(0)
+    const isFile = (entry.typeflag ?? '0') === '0' || entry.typeflag === '\0'
+    chunks.push(buildTarHeader({
+      name: entry.name,
+      mode: entry.mode ?? 0o755,
+      size: isFile ? content.length : 0,
+      typeflag: entry.typeflag ?? '0',
+      linkname: entry.linkname ?? '',
+      prefix: entry.prefix ?? '',
+    }))
+    if (isFile && content.length > 0) {
+      chunks.push(content)
+      const rem = content.length % 512
+      if (rem !== 0) chunks.push(Buffer.alloc(512 - rem, 0))
+    }
+  }
+  chunks.push(Buffer.alloc(1024, 0))
+  return zlib.gzipSync(Buffer.concat(chunks))
+}
+
+test('prerelease metadata, release target matrix, and HTTPS/loopback URL policy', async () => {
+  const pkg = JSON.parse(await fs.readFile(path.join(ROOT, 'package.json'), 'utf8'))
+  assert.equal(pkg.name, 'dsh-mneko')
+  assert.equal(pkg.version, '0.1.0-alpha.1')
+  assert.equal(pkg.license, 'MIT')
+  assert.deepEqual(pkg.publishConfig, { access: 'public', tag: 'alpha' })
+  assert.deepEqual(pkg.repository, { type: 'git', url: 'git+https://github.com/Grivn/dsh-mneko.git' })
+  assert.equal(pkg.homepage, 'https://github.com/Grivn/dsh-mneko#readme')
+  assert.deepEqual(pkg.bugs, { url: 'https://github.com/Grivn/dsh-mneko/issues' })
+  assert.deepEqual(pkg.files, ['lib', 'cordis.patch.yml', 'README.md', 'LICENSE'])
+  assert.equal(pkg.dependencies, undefined)
+  assert.equal(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-sidebar-right'), true)
+
+  assert.equal(DEFAULT_MNEKO_RUNTIME_VERSION, 'v0.1.0-alpha.1')
+  assert.equal(DEFAULT_MNEKO_RELEASE_BASE_URL, 'https://github.com/mnemon-dev/mneko-release/releases/download/v0.1.0-alpha.1')
+  assert.equal(MNEKO_DESKTOP_RELEASE_URL, 'https://github.com/mnemon-dev/mneko-release/releases')
+
+  assert.deepEqual(resolveMnekoReleaseTarget('darwin', 'arm64'), {
+    os: 'darwin',
+    arch: 'arm64',
+    version: 'v0.1.0-alpha.1',
+    archiveName: 'mneko-runtime-v0.1.0-alpha.1-darwin-arm64.tar.gz',
+  })
+  assert.equal(resolveMnekoReleaseTarget('darwin', 'x64')?.archiveName, 'mneko-runtime-v0.1.0-alpha.1-darwin-amd64.tar.gz')
+  assert.equal(resolveMnekoReleaseTarget('linux', 'arm64')?.archiveName, 'mneko-runtime-v0.1.0-alpha.1-linux-arm64.tar.gz')
+  assert.equal(resolveMnekoReleaseTarget('linux', 'x64')?.archiveName, 'mneko-runtime-v0.1.0-alpha.1-linux-amd64.tar.gz')
+  assert.equal(resolveMnekoReleaseTarget('win32', 'x64')?.archiveName, 'mneko-runtime-v0.1.0-alpha.1-windows-amd64.tar.gz')
+  assert.equal(resolveMnekoReleaseTarget('win32', 'arm64')?.archiveName, 'mneko-runtime-v0.1.0-alpha.1-windows-arm64.tar.gz')
+  assert.equal(resolveMnekoReleaseTarget('freebsd', 'x64'), null)
+  assert.equal(resolveMnekoReleaseTarget('linux', 'ia32'), null)
+
+  assert.equal(resolveMnekoReleaseBaseUrl({}), DEFAULT_MNEKO_RELEASE_BASE_URL)
+  assert.equal(resolveMnekoReleaseBaseUrl({ MNEKO_RELEASE_BASE_URL: 'http://127.0.0.1:18999/rel/' }), 'http://127.0.0.1:18999/rel')
+  assert.equal(resolveMnekoReleaseBaseUrl({ MNEKO_RELEASE_BASE_URL: 'http://localhost:18999' }), 'http://localhost:18999')
+  assert.equal(resolveMnekoReleaseBaseUrl({ MNEKO_RELEASE_BASE_URL: 'https://releases.example.com/v0.1.0-alpha.1/' }), 'https://releases.example.com/v0.1.0-alpha.1')
+  for (const invalid of [
+    'http://example.com/releases',
+    'http://127.0.0.1/no-port',
+    'http://127.0.0.1.evil.com:8080/rel',
+    'ftp://127.0.0.1:8080/rel',
+    'https://user:pass@example.com/rel',
+  ]) {
+    assert.throws(() => resolveMnekoReleaseBaseUrl({ MNEKO_RELEASE_BASE_URL: invalid }))
+  }
+})
+
+test('install-runtime downloads, verifies SHA-256 + PAX tar.gz, stages into isolated MNEKO_RUNTIME_FILE dir, deduplicates, and auto-starts', { skip: process.platform === 'win32' }, async () => {
+  const target = resolveMnekoReleaseTarget()
+  assert.ok(target, 'expected current platform/arch to be supported')
+
+  const tmpDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-mneko-install-')))
+  const runtimeFile = path.join(tmpDir, 'runtime.json')
+
+  const daemonScript = `#!${process.execPath}
+const fs = require('node:fs');
+const http = require('node:http');
+const args = process.argv.slice(2);
+const rtIdx = args.indexOf('-runtime-file');
+const rtPath = rtIdx >= 0 ? args[rtIdx + 1] : '';
+const token = 'installed-tok-777';
+const srv = http.createServer((req, res) => {
+  if (req.url === '/api/v1/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, version: '0.1.0-alpha.1' }));
+    return;
+  }
+  if (req.url && req.url.startsWith('/app/')) {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<!doctype html><title>Mneko</title>');
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ ok: true }));
+});
+srv.listen(0, '127.0.0.1', () => {
+  const url = 'http://127.0.0.1:' + srv.address().port;
+  if (rtPath) {
+    fs.writeFileSync(rtPath, JSON.stringify({
+      version: '0.1.0-alpha.1',
+      embedProtocol: ${JSON.stringify(MNEKO_EMBED_PROTOCOL)},
+      pid: process.pid,
+      url,
+      appUrl: url + '/app/',
+      token,
+      userId: 'installed-user',
+    }));
+  }
+});
+setTimeout(() => process.exit(0), 15000).unref();
+`
+  const helperScript = `#!${process.execPath}\nprocess.exit(0)\n`
+  const archiveGz = buildTarGz([
+    { name: 'bin/', typeflag: '5', mode: 0o755, pax: { comment: 'global-pax-header-中文' }, paxGlobal: true },
+    { name: 'bin/mneko', typeflag: '2', linkname: 'ignored-link', pax: { path: 'bin/mneko', linkpath: 'mnekod' } },
+    { name: 'bin/mnekoctl', typeflag: '2', linkname: './mnekod' },
+    { name: 'bin/placeholder-name', typeflag: '0', mode: 0o755, content: daemonScript, pax: { path: 'bin/mnekod' } },
+    { name: 'bin/mnemon-index', typeflag: '\0', mode: 0o755, content: helperScript },
+    { name: 'bin/mnemon-horizon', typeflag: '0', mode: 0o644, content: helperScript },
+  ])
+  const sha256 = crypto.createHash('sha256').update(archiveGz).digest('hex')
+  const checksumsTxt = `# Mneko release checksums\n${sha256}  ${target.archiveName}\n`
+
+  let checksumHits = 0
+  let archiveHits = 0
+  const releaseServer = http.createServer((req, res) => {
+    if (req.url === '/checksums.txt') {
+      checksumHits++
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
+      res.end(checksumsTxt)
+      return
+    }
+    if (req.url === `/${target.archiveName}`) {
+      archiveHits++
+      res.writeHead(200, { 'Content-Type': 'application/gzip', 'Content-Length': String(archiveGz.length) })
+      res.end(archiveGz)
+      return
+    }
+    res.writeHead(404)
+    res.end('not found')
+  })
+  await new Promise(resolve => releaseServer.listen(0, '127.0.0.1', resolve))
+  const releaseBaseUrl = `http://127.0.0.1:${releaseServer.address().port}`
+
+  const prevRuntimeFile = process.env.MNEKO_RUNTIME_FILE
+  const prevReleaseUrl = process.env.MNEKO_RELEASE_BASE_URL
+  const prevBin = process.env.MNEKO_BIN
+  process.env.MNEKO_RUNTIME_FILE = runtimeFile
+  process.env.MNEKO_RELEASE_BASE_URL = releaseBaseUrl
+  delete process.env.MNEKO_BIN
+
+  const mgr = new MnekoRuntimeManager(resolveMnekoConfig({ autoStart: false }))
+  const rpc = createMnekoRpcHandler(mgr)
+
+  try {
+    const initial = await rpc('status', {})
+    assert.equal(initial.ok, true)
+    assert.equal(initial.value.online, false)
+    assert.equal(initial.value.canAutoStart, false)
+    assert.equal(initial.value.canInstallRuntime, true)
+    assert.equal(initial.value.installingRuntime, false)
+    assert.equal(initial.value.releaseUrl, MNEKO_DESKTOP_RELEASE_URL)
+    assert.equal(initial.value.runtimeVersion, DEFAULT_MNEKO_RUNTIME_VERSION)
+
+    // Reject missing confirmation
+    for (const badPayload of [undefined, null, {}, { confirmed: false }, { confirmed: 'true' }]) {
+      const unconfirmed = await rpc('install-runtime', badPayload)
+      assert.deepEqual(unconfirmed, {
+        ok: false,
+        error: {
+          code: 'confirmation-required',
+          message: '请先确认下载并安装本机 Mneko 运行时。',
+        },
+      })
+    }
+    assert.equal(checksumHits, 0)
+    assert.equal(archiveHits, 0)
+
+    // Reject worker runtime
+    const workerRpc = createMnekoRpcHandler({ worker: { online: true } })
+    assert.equal((await workerRpc('install-runtime', { confirmed: true })).ok, false)
+
+    // Concurrent install-runtime calls share one in-flight promise
+    const [resA, resB] = await Promise.all([
+      rpc('install-runtime', { confirmed: true, theme: 'dark' }),
+      rpc('install-runtime', { confirmed: true, theme: 'light' }),
+    ])
+    assert.equal(checksumHits, 1)
+    assert.equal(archiveHits, 1)
+    assert.equal(resA.ok, true)
+    assert.equal(resB.ok, true)
+    assert.equal(resA.value.online, true)
+    assert.equal(resA.value.canAutoStart, true)
+    assert.equal(resA.value.canInstallRuntime, false)
+    assert.equal(resA.value.installingRuntime, false)
+    assert.match(resA.value.embedUrl, /host=dsh&theme=dark&userId=installed-user#token=installed-tok-777$/)
+    assert.match(resB.value.embedUrl, /host=dsh&theme=light&userId=installed-user#token=installed-tok-777$/)
+
+    // Verify isolated <tmpDir>/bin contents, permissions, symlinks, and zero leftover staging dirs
+    const binDir = path.join(tmpDir, 'bin')
+    const binEntries = (await fs.readdir(binDir)).sort()
+    assert.deepEqual(binEntries, ['mneko', 'mnekoctl', 'mnekod', 'mnemon-horizon', 'mnemon-index'])
+    for (const exe of ['mnekod', 'mnemon-index', 'mnemon-horizon']) {
+      const st = await fs.lstat(path.join(binDir, exe))
+      assert.equal(st.isFile(), true)
+      assert.equal((st.mode & 0o111) !== 0, true)
+    }
+    for (const link of ['mneko', 'mnekoctl']) {
+      const st = await fs.lstat(path.join(binDir, link))
+      assert.equal(st.isSymbolicLink(), true)
+      assert.equal(await fs.readlink(path.join(binDir, link)), 'mnekod')
+    }
+
+    // Already-online daemon skips downloading
+    const againOnline = await rpc('install-runtime', { confirmed: true })
+    assert.equal(againOnline.ok, true)
+    assert.equal(againOnline.value.online, true)
+    assert.equal(checksumHits, 1)
+    assert.equal(archiveHits, 1)
+
+    // Stop daemon and verify already-installed binary in <tmpDir>/bin also skips downloading and restarts
+    const info1 = JSON.parse(await fs.readFile(runtimeFile, 'utf8'))
+    if (info1.pid > 1) {
+      process.kill(info1.pid, 'SIGTERM')
+      for (let i = 0; i < 30; i++) {
+        if (!(await discoverLocalMneko({ runtimeFile })).online) break
+        await new Promise(r => setTimeout(r, 50))
+      }
+    }
+    await fs.rm(runtimeFile, { force: true })
+    const restartRes = await rpc('install-runtime', { confirmed: true })
+    assert.equal(restartRes.ok, true)
+    assert.equal(restartRes.value.online, true)
+    assert.equal(checksumHits, 1)
+    assert.equal(archiveHits, 1)
+  } finally {
+    mgr.dispose()
+    const info = JSON.parse(await fs.readFile(runtimeFile, 'utf8').catch(() => '{}'))
+    if (info.pid > 1) {
+      try { process.kill(info.pid, 'SIGTERM') } catch {}
+    }
+    if (prevRuntimeFile === undefined) delete process.env.MNEKO_RUNTIME_FILE
+    else process.env.MNEKO_RUNTIME_FILE = prevRuntimeFile
+    if (prevReleaseUrl === undefined) delete process.env.MNEKO_RELEASE_BASE_URL
+    else process.env.MNEKO_RELEASE_BASE_URL = prevReleaseUrl
+    if (prevBin === undefined) delete process.env.MNEKO_BIN
+    else process.env.MNEKO_BIN = prevBin
+    await new Promise(resolve => releaseServer.close(resolve))
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('installer rejects SHA-256 mismatch, path traversal, escaping symlinks/hardlinks, and creates Windows .exe links', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-mneko-sec-'))
+  let server
+  try {
+    // 1. Checksum mismatch rejected before unpacking
+    const validGz = buildTarGz([
+      { name: 'bin/mnekod', content: 'bin1' },
+      { name: 'bin/mnemon-index', content: 'bin2' },
+      { name: 'bin/mnemon-horizon', content: 'bin3' },
+    ])
+    const winTarget = resolveMnekoReleaseTarget('win32', 'x64')
+    const winGz = buildTarGz([
+      { name: 'bin/mnekod.exe', content: 'MZ-daemon' },
+      { name: 'bin/mnemon-index.exe', content: 'MZ-index' },
+      { name: 'bin/mnemon-horizon.exe', content: 'MZ-horizon' },
+    ])
+    const winSha = crypto.createHash('sha256').update(winGz).digest('hex')
+    let serveWrongHash = true
+
+    server = http.createServer((req, res) => {
+      if (req.url === '/checksums.txt') {
+        const badHash = '0'.repeat(64)
+        const target = resolveMnekoReleaseTarget('darwin', 'arm64')
+        res.end(
+          `${serveWrongHash ? badHash : crypto.createHash('sha256').update(validGz).digest('hex')}  ${target.archiveName}\n` +
+          `${winSha}  ${winTarget.archiveName}\n`,
+        )
+        return
+      }
+      if (req.url === `/${winTarget.archiveName}`) {
+        res.end(winGz)
+        return
+      }
+      res.end(validGz)
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const baseUrl = `http://127.0.0.1:${server.address().port}`
+
+    const mismatchDir = path.join(tmpDir, 'mismatch')
+    await assert.rejects(
+      installMnekoRuntime({
+        runtimeFile: path.join(mismatchDir, 'runtime.json'),
+        platform: 'darwin',
+        arch: 'arm64',
+        env: { MNEKO_RELEASE_BASE_URL: baseUrl },
+      }),
+      /checksum mismatch/i,
+    )
+    await assert.rejects(fs.stat(path.join(mismatchDir, 'bin')), { code: 'ENOENT' })
+
+    // 2. Windows archive creates mneko.exe & mnekoctl.exe hardlinks/copies automatically
+    const winDir = path.join(tmpDir, 'win')
+    const installedWin = await installMnekoRuntime({
+      runtimeFile: path.join(winDir, 'runtime.json'),
+      platform: 'win32',
+      arch: 'x64',
+      env: { MNEKO_RELEASE_BASE_URL: baseUrl },
+    })
+    assert.equal(installedWin.binaryPath, path.join(winDir, 'bin', 'mnekod.exe'))
+    assert.deepEqual(
+      (await fs.readdir(path.join(winDir, 'bin'))).sort(),
+      ['mneko.exe', 'mnekoctl.exe', 'mnekod.exe', 'mnemon-horizon.exe', 'mnemon-index.exe'],
+    )
+    assert.equal(await fs.readFile(path.join(winDir, 'bin', 'mneko.exe'), 'utf8'), 'MZ-daemon')
+    assert.equal(await fs.readFile(path.join(winDir, 'bin', 'mnekoctl.exe'), 'utf8'), 'MZ-daemon')
+
+    // 3. Path traversal & link-escape rejections in extractMnekoRuntimeTarGz
+    const maliciousArchives = [
+      [{ name: '../evil', content: 'bad' }],
+      [{ name: 'bin/../evil', content: 'bad' }],
+      [{ name: '/etc/passwd', content: 'bad' }],
+      [{ name: 'outside/mnekod', content: 'bad' }],
+      [{ name: 'bin/sub/mnekod', content: 'bad' }],
+      [{ name: 'bin/mnekod', content: 'bad', pax: { path: 'bin/../../outside' } }],
+      [{ name: 'bin/mnekod', content: 'ok' }, { name: 'bin/mneko', typeflag: '2', linkname: '../outside' }],
+      [{ name: 'bin/mnekod', content: 'ok' }, { name: 'bin/mneko', typeflag: '2', linkname: '/etc/passwd' }],
+      [{ name: 'bin/mnekod', content: 'ok' }, { name: 'bin/mneko', typeflag: '2', linkname: 'mnekod', pax: { linkpath: '../escape' } }],
+      [{ name: 'bin/mnekod', content: 'ok' }, { name: 'bin/mneko', typeflag: '1', linkname: '../outside' }],
+    ]
+    for (let i = 0; i < maliciousArchives.length; i++) {
+      const stage = path.join(tmpDir, `stage-${i}`)
+      await fs.mkdir(stage, { recursive: true })
+      await assert.rejects(
+        extractMnekoRuntimeTarGz(buildTarGz(maliciousArchives[i]), stage, 'darwin'),
+        /forbidden|Archive entry|Unexpected|must stay within bin/i,
+      )
+    }
+
+    // 4. Missing required executable rejected cleanly with zero leftover .stage-* dir
+    serveWrongHash = false
+    const incompleteGz = buildTarGz([
+      { name: 'bin/mnekod', content: 'bin1' },
+      { name: 'bin/mnemon-index', content: 'bin2' },
+    ])
+    const incSha = crypto.createHash('sha256').update(incompleteGz).digest('hex')
+    await new Promise(resolve => server.close(resolve))
+    const targetDar = resolveMnekoReleaseTarget('darwin', 'arm64')
+    server = http.createServer((req, res) => {
+      if (req.url === '/checksums.txt') {
+        res.end(`${incSha}  ${targetDar.archiveName}\n`)
+        return
+      }
+      res.end(incompleteGz)
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const incDir = path.join(tmpDir, 'incomplete')
+    await assert.rejects(
+      installMnekoRuntime({
+        runtimeFile: path.join(incDir, 'runtime.json'),
+        platform: 'darwin',
+        arch: 'arm64',
+        env: { MNEKO_RELEASE_BASE_URL: `http://127.0.0.1:${server.address().port}` },
+      }),
+      /missing required executable: mnemon-horizon/i,
+    )
+    assert.deepEqual(await fs.readdir(path.join(incDir, 'bin')), [])
+  } finally {
+    if (server) await new Promise(resolve => server.close(resolve)).catch(() => {})
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('client bundle integrates DSH Native Right Sidebar, omits conversation.view, and falls back gracefully on older hosts', async () => {
+  const clientCode = await fs.readFile(path.join(ROOT, 'lib/client.js'), 'utf8')
+  const req = createRequire(import.meta.url)
+
+  function loadClientPlugin() {
+    let loaded = null
+    const winListeners = new Map()
+    const fakeDoc = {
+      documentElement: { lang: 'zh-CN' },
+      head: { appendChild() {} },
+      body: {
+        dataset: {},
+        style: { setProperty() {}, removeProperty() {} },
+        hasAttribute: () => false,
+      },
+      querySelector: () => null,
+      createElement: () => ({ dataset: {}, textContent: '' }),
+    }
+    const fakeWin = {
+      innerWidth: 1440,
+      __ModuleLoader__: {
+        load(spec) {
+          loaded = spec
+        },
+      },
+      getComputedStyle: () => ({ getPropertyValue: () => '' }),
+      addEventListener(type, fn) {
+        const list = winListeners.get(type) || []
+        list.push(fn)
+        winListeners.set(type, list)
+      },
+      removeEventListener(type, fn) {
+        const list = winListeners.get(type) || []
+        winListeners.set(type, list.filter(item => item !== fn))
+      },
+      dispatch(type, event) {
+        for (const fn of winListeners.get(type) || []) fn(event)
+      },
+    }
+
+    const prevWin = globalThis.window
+    const prevDoc = globalThis.document
+    globalThis.window = fakeWin
+    globalThis.document = fakeDoc
+    try {
+      new Function('window', 'document', clientCode)(fakeWin, fakeDoc)
+      assert.ok(loaded, 'expected __ModuleLoader__.load to capture plugin')
+      const exports = loaded.factory(id => req(id))
+      return { exports, fakeWin, fakeDoc, restore() {
+        if (prevWin === undefined) delete globalThis.window
+        else globalThis.window = prevWin
+        if (prevDoc === undefined) delete globalThis.document
+        else globalThis.document = prevDoc
+      } }
+    } catch (err) {
+      if (prevWin === undefined) delete globalThis.window
+      else globalThis.window = prevWin
+      if (prevDoc === undefined) delete globalThis.document
+      else globalThis.document = prevDoc
+      throw err
+    }
+  }
+
+  // 1. Modern DSH 0.2.1+ host with sidebarRightTabs & sidebarRight
+  const modern = loadClientPlugin()
+  const cleanups = []
+  try {
+    const registeredSlots = []
+    const registeredTypes = []
+    const openTabCalls = []
+    let expanded = false
+    let activeTab = undefined
+    let toggleExpandedCalls = 0
+    let toggleFullscreenCalls = 0
+    let mountedSession = 'session-1'
+    const mountedListeners = new Set()
+
+    const sidebarRight = {
+      mounted: {
+        getSnapshot: () => mountedSession,
+        subscribe(fn) {
+          mountedListeners.add(fn)
+          return () => mountedListeners.delete(fn)
+        },
+      },
+      openTab(kind, options) {
+        if (!mountedSession) throw new Error('no session on screen')
+        openTabCalls.push({ kind, options })
+        expanded = true
+        activeTab = { id: 'tab-1', kind, title: 'Mneko' }
+      },
+      active: () => activeTab,
+      isExpanded: () => expanded,
+      toggleExpanded() {
+        toggleExpandedCalls++
+        expanded = !expanded
+      },
+      commandTarget: () => ({ sessionId: mountedSession, paneId: 'pane-1', host: 'dock', tabId: 'tab-1' }),
+      toggleFullscreen() {
+        toggleFullscreenCalls++
+      },
+    }
+    const sidebarRightTabs = {
+      register(def) {
+        registeredTypes.push(def)
+        return () => {}
+      },
+    }
+
+    const ctx = {
+      sidebarRight,
+      sidebarRightTabs,
+      locale: { language: 'zh-CN' },
+      connection: {
+        rpc: {
+          async call(_ch, endpoint) {
+            if (endpoint === 'connect' || endpoint === 'discover' || endpoint === 'status') {
+              return {
+                ok: true,
+                value: {
+                  online: false,
+                  runtimeFile: '/tmp/runtime.json',
+                  canAutoStart: false,
+                  canInstallRuntime: true,
+                  installingRuntime: false,
+                  releaseUrl: MNEKO_DESKTOP_RELEASE_URL,
+                  runtimeVersion: DEFAULT_MNEKO_RUNTIME_VERSION,
+                  managed: false,
+                  showConversationTab: false,
+                },
+              }
+            }
+            return { ok: true, value: false }
+          },
+        },
+      },
+      slots: {
+        inject(_name, factory) {
+          const stop = factory()
+          return typeof stop === 'function' ? stop : () => {}
+        },
+        register(options, component) {
+          registeredSlots.push({ options, component })
+          return () => {}
+        },
+      },
+      on() { return () => {} },
+      effect(fn) {
+        const stop = fn()
+        if (typeof stop === 'function') cleanups.push(stop)
+        return () => {}
+      },
+    }
+
+    modern.exports.apply(ctx)
+
+    // Never registers conversation.view or shell.overlay when native sidebarRightTabs is present
+    const slotNames = registeredSlots.map(s => s.options.name)
+    assert.equal(slotNames.includes('conversation.view'), false)
+    assert.equal(slotNames.includes('shell.overlay'), false)
+    assert.equal(slotNames.includes('sidebar.right.pane.tab'), true)
+    assert.equal(slotNames.includes('sidebar.right.pane.tab.title'), true)
+    assert.equal(slotNames.includes('conversation.session.header.utilities'), true)
+    assert.equal(slotNames.includes('sidebar.footer.action'), true)
+
+    const paneTabSlot = registeredSlots.find(s => s.options.name === 'sidebar.right.pane.tab')
+    const paneTitleSlot = registeredSlots.find(s => s.options.name === 'sidebar.right.pane.tab.title')
+    assert.equal(paneTabSlot.options.key, 'dsh-mneko/panel')
+    assert.equal(paneTitleSlot.options.key, 'dsh-mneko/panel')
+
+    // Stage 1 guide card registration
+    assert.equal(registeredTypes.length, 1)
+    assert.equal(registeredTypes[0].id, 'dsh-mneko/panel')
+    assert.equal(registeredTypes[0].kind, 'mneko')
+    assert.equal(registeredTypes[0].keepMounted, true)
+    assert.equal(registeredTypes[0].title('sidebar://page/mneko'), 'Mneko')
+    assert.equal(registeredTypes[0].guide.length, 1)
+    assert.equal(registeredTypes[0].guide[0].id, 'mneko')
+    assert.equal(registeredTypes[0].guide[0].order, 45)
+    assert.equal(registeredTypes[0].guide[0].description(), '浏览对话主题、原文脉络与交办任务')
+    ctx.locale.language = 'en-US'
+    assert.equal(registeredTypes[0].guide[0].description(), 'Browse conversation topics, source threads, and tasks')
+
+    // Alt+M opens native Right Sidebar tab, second Alt+M collapses cleanly
+    let preventedKey = false
+    modern.fakeWin.dispatch('keydown', {
+      altKey: true,
+      metaKey: false,
+      ctrlKey: false,
+      code: 'KeyM',
+      preventDefault() { preventedKey = true },
+    })
+    assert.equal(preventedKey, true)
+    assert.equal(openTabCalls.length, 1)
+    assert.deepEqual(openTabCalls[0], { kind: 'mneko', options: undefined })
+    assert.equal(expanded, true)
+
+    modern.fakeWin.dispatch('keydown', {
+      altKey: true,
+      metaKey: false,
+      ctrlKey: false,
+      code: 'KeyM',
+      preventDefault() {},
+    })
+    assert.equal(toggleExpandedCalls, 1)
+    assert.equal(expanded, false)
+
+    // dsh-mneko:open with viewId opens tab with params even if dispatched while on 记忆系统 (mounted === undefined)
+    mountedSession = undefined
+    let preventedOpen = false
+    modern.fakeWin.dispatch('dsh-mneko:open', {
+      detail: { viewId: 'view-99' },
+      preventDefault() { preventedOpen = true },
+    })
+    assert.equal(preventedOpen, true)
+    assert.equal(openTabCalls.length, 1) // queued until session mounts
+    mountedSession = 'session-1'
+    for (const fn of mountedListeners) fn()
+    assert.equal(openTabCalls.length, 2)
+    assert.deepEqual(openTabCalls[1], { kind: 'mneko', options: { params: { viewId: 'view-99' } } })
+
+    // dsh-mneko:open with pane: 'settings' navigates even while already expanded
+    modern.fakeWin.dispatch('dsh-mneko:open', {
+      detail: { pane: 'settings' },
+      preventDefault() {},
+    })
+    assert.equal(openTabCalls.length, 3)
+    assert.deepEqual(openTabCalls[2], { kind: 'mneko', options: { params: { pane: 'settings' } } })
+    assert.equal(toggleFullscreenCalls, 0)
+  } finally {
+    for (const stop of cleanups.reverse()) stop()
+    modern.restore()
+  }
+
+  // 2. Fallback DSH host without sidebarRightTabs still omits conversation.view and uses shell.overlay
+  const legacy = loadClientPlugin()
+  const legacyCleanups = []
+  try {
+    const legacySlots = []
+    legacy.exports.apply({
+      connection: { rpc: { async call() { return { ok: false, error: { code: 'offline', message: 'offline' } } } } },
+      slots: {
+        inject(_name, factory) { const stop = factory(); return typeof stop === 'function' ? stop : () => {} },
+        register(options, component) { legacySlots.push({ options, component }); return () => {} },
+      },
+      on() { return () => {} },
+      effect(fn) { const stop = fn(); if (typeof stop === 'function') legacyCleanups.push(stop); return () => {} },
+    })
+    const legacyNames = legacySlots.map(s => s.options.name)
+    assert.equal(legacyNames.includes('conversation.view'), false)
+    assert.equal(legacyNames.includes('shell.overlay'), true)
+  } finally {
+    for (const stop of legacyCleanups.reverse()) stop()
+    legacy.restore()
+  }
+
+  // Ensure showConversationTab toggle was removed from Settings UI bundle
+  assert.equal(clientCode.includes('dsh-mneko-pref-showConversationTab'), false)
 })

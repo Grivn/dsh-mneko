@@ -15,6 +15,8 @@ export interface MnekoEmbedFrameProps {
   query?: string
   canAutoStart?: boolean
   starting?: boolean
+  installing?: boolean
+  installActions?: React.ReactNode
   statusError?: string
   onStartLocal?: () => void
   onRetryDiscover?: () => void
@@ -35,6 +37,8 @@ export const MnekoEmbedFrame = React.forwardRef<MnekoEmbedFrameHandle, MnekoEmbe
       query,
       canAutoStart = false,
       starting = false,
+      installing = false,
+      installActions,
       statusError,
       onStartLocal,
       onRetryDiscover,
@@ -146,6 +150,7 @@ export const MnekoEmbedFrame = React.forwardRef<MnekoEmbedFrameHandle, MnekoEmbe
       </div>
     }
     if (!embedUrl) {
+      const busy = starting || installing
       return (
         <div className={`dsh-mneko-offline ${className || ''}`} style={style} data-testid="dsh-mneko-offline">
           <div className="dsh-mneko-offline-orb" aria-hidden="true">
@@ -153,7 +158,9 @@ export const MnekoEmbedFrame = React.forwardRef<MnekoEmbedFrameHandle, MnekoEmbe
           </div>
           <div className="dsh-mneko-offline-title">连接本地 Mneko</div>
           <div className="dsh-mneko-offline-desc">
-            启动 Mneko 桌面端或本地服务后，即可在此查看各台设备上的进展和原始对话。
+            {installActions
+              ? '尚未检测到本地 Mneko，可一键校验安装并启动本机服务，或下载独立桌面端。'
+              : '启动 Mneko 桌面端或本地服务后，即可在此查看各台设备上的进展和原始对话。'}
           </div>
           {statusError ? <div className="dsh-mneko-offline-err">{statusError}</div> : null}
           <div className="dsh-mneko-offline-actions">
@@ -161,17 +168,17 @@ export const MnekoEmbedFrame = React.forwardRef<MnekoEmbedFrameHandle, MnekoEmbe
               <button
                 type="button"
                 className="dsh-mneko-btn-primary"
-                disabled={starting}
+                disabled={busy}
                 onClick={onStartLocal}
               >
                 {starting ? '正在启动本地 Mneko…' : '启动本地 Mneko'}
               </button>
-            ) : null}
+            ) : installActions}
             {onRetryDiscover ? (
               <button
                 type="button"
                 className="dsh-mneko-btn-ghost"
-                disabled={starting}
+                disabled={busy}
                 onClick={onRetryDiscover}
               >
                 重新检测

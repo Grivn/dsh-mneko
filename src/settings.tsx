@@ -13,7 +13,8 @@ export function MnekoSettings({ controller, close }: { controller: MnekoUiContro
   const prefs = status?.preferences
   const on = prefs?.enabled ?? true
   const online = Boolean(status?.online)
-  const waiting = Boolean(saving || snap.starting)
+  const installing = Boolean(snap.installing || status?.installingRuntime)
+  const waiting = Boolean(saving || snap.starting || installing)
 
   useEffect(() => { void controller.refresh() }, [controller])
 
@@ -35,12 +36,17 @@ export function MnekoSettings({ controller, close }: { controller: MnekoUiContro
       <div className="dsh-mneko-preferences">
         <div className="dsh-mneko-option dsh-mneko-connection">
           <span className="dsh-mneko-identity"><MnekoMark size={26} /><strong>Mneko</strong></span>
-          <span role="status">{!status ? '正在检测' : !on ? '已关闭' : online ? '已连接' : '未连接'}
+          <span role="status">{!status ? '正在检测' : !on ? '已关闭' : online ? '已连接' : installing ? '正在安装本机服务…' : '未连接'}
             {online && status?.version && <span className="dsh-mneko-version">v{status.version}</span>}
           </span>
           {on && online && <button type="button" onClick={() => enter(false)}>打开主题</button>}
           {on && !online && status?.canAutoStart && <button type="button" disabled={waiting} onClick={controller.startLocal}>{snap.starting ? '启动中…' : '启动 Mneko'}</button>}
-          {on && !online && !status?.canAutoStart && <button type="button" disabled={waiting} onClick={() => void controller.refresh()}>重新检测</button>}
+          {on && !online && !status?.canAutoStart && status?.canInstallRuntime && (
+            <button type="button" disabled={waiting} onClick={controller.installLocal}>
+              {installing ? '安装中…' : '一键安装并启动本机服务'}
+            </button>
+          )}
+          {on && !online && !status?.canAutoStart && !status?.canInstallRuntime && <button type="button" disabled={waiting} onClick={() => void controller.refresh()}>重新检测</button>}
         </div>
         {prefs && row('enabled', '在 DSH 中使用 Mneko', '关闭后移除面板和对话工具。独立应用和已有数据会保留。')}
       </div>
@@ -49,7 +55,6 @@ export function MnekoSettings({ controller, close }: { controller: MnekoUiContro
           <h3>会话</h3>
           <div className="dsh-mneko-preferences">
             {row('injectMemory', '为新会话提供主题目录', '每个会话最多一次。关闭后仍可按需查找历史。')}
-            {row('showConversationTab', '显示 Mneko 会话页签', '关闭后仍可从侧边栏打开。')}
             {row('autoStart', '自动启动本地服务', '需要时启动 Mneko，已在运行时直接连接。')}
           </div>
         </>

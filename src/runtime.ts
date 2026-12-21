@@ -4,17 +4,39 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
-import type {
-  MnekoClientStatus,
-  MnekoDiscoveredEndpoint,
-  MnekoPluginConfig,
-  MnekoRuntimeDiscovery,
+import {
+  installMnekoRuntime,
+  isMnekoRuntimeInstallSupported,
+} from './installer.ts'
+import {
+  DEFAULT_MNEKO_RUNTIME_VERSION,
+  MNEKO_DESKTOP_RELEASE_URL,
+  type MnekoClientStatus,
+  type MnekoDiscoveredEndpoint,
+  type MnekoPluginConfig,
+  type MnekoRuntimeDiscovery,
 } from './protocol.ts'
 
 export function defaultMnekoRuntimeFile(): string {
   const override = process.env.MNEKO_RUNTIME_FILE?.trim()
   if (override) return override
   return path.join(os.homedir(), '.mneko', 'runtime.json')
+}
+
+function defaultUserMnekoRuntimeFile(home = os.homedir(), platform = process.platform): string {
+  const paths = platform === 'win32' ? path.win32 : path.posix
+  return paths.join(home, '.mneko', 'runtime.json')
+}
+
+function isIsolatedMnekoRuntimeFile(
+  runtimeFile: string | undefined,
+  home = os.homedir(),
+  platform = process.platform,
+): boolean {
+  const trimmed = runtimeFile?.trim()
+  if (!trimmed) return false
+  const paths = platform === 'win32' ? path.win32 : path.posix
+  return paths.resolve(trimmed) !== paths.resolve(defaultUserMnekoRuntimeFile(home, platform))
 }
 
 export function buildMnekoEmbedUrl(
@@ -52,9 +74,18 @@ async function isDirectory(dirPath: string): Promise<boolean> {
   }
 }
 
-export function standalonePaths(platform: NodeJS.Platform, home: string, env: NodeJS.ProcessEnv) {
+export function standalonePaths(
+  platform: NodeJS.Platform,
+  home: string,
+  env: NodeJS.ProcessEnv,
+  runtimeFile?: string,
+) {
   const paths = platform === 'win32' ? path.win32 : path.posix
   const daemon = platform === 'win32' ? 'mnekod.exe' : 'mnekod'
+  const effectiveRuntimeFile = runtimeFile?.trim() || env.MNEKO_RUNTIME_FILE?.trim()
+  if (isIsolatedMnekoRuntimeFile(effectiveRuntimeFile, home, platform)) {
+    return [paths.join(paths.dirname(paths.resolve(effectiveRuntimeFile!)), 'bin', daemon)]
+  }
   const installed: string[] = []
   if (platform === 'darwin') {
     for (const apps of ['/Applications', paths.join(home, 'Applications')]) {
@@ -78,9 +109,18 @@ export function standalonePaths(platform: NodeJS.Platform, home: string, env: No
 // standalone installation. Always prefer a desktop app installed later.
 const bundledPath = fileURLToPath(new URL('./runtime/bin/mnekod' + (process.platform === 'win32' ? '.exe' : ''), import.meta.url))
 
-export async function findLocalMnekoBinary(explicitPath?: string, standaloneOnly = false): Promise<string | null> {
-  const candidates = [explicitPath?.trim(), process.env.MNEKO_BIN?.trim(),
-    ...standalonePaths(process.platform, os.homedir(), process.env), ...(standaloneOnly ? [] : [bundledPath])]
+export async function findLocalMnekoBinary(
+  explicitPath?: string,
+  standaloneOnly = false,
+  runtimeFile?: string,
+): Promise<string | null> {
+  const isolated = isIsolatedMnekoRuntimeFile(runtimeFile || process.env.MNEKO_RUNTIME_FILE)
+  const candidates = [
+    explicitPath?.trim(),
+    process.env.MNEKO_BIN?.trim(),
+    ...standalonePaths(process.platform, os.homedir(), process.env, runtimeFile),
+    ...(standaloneOnly || isolated ? [] : [bundledPath]),
+  ]
   for (const candidate of candidates) {
     if (candidate && await isExecutableFile(candidate)) return candidate
   }
@@ -96,17 +136,27 @@ export async function hasRunningMneko(file = defaultMnekoRuntimeFile()): Promise
   } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM' }
 }
 
-async function findLocalMnekoUiDir(binaryPath: string, explicitUiDir?: string): Promise<string | undefined> {
+async function findLocalMnekoUiDir(
+  binaryPath: string,
+  explicitUiDir?: string,
+  runtimeFile?: string,
+): Promise<string | undefined> {
   const home = os.homedir()
   const binDir = path.dirname(binaryPath)
+  const isolated = isIsolatedMnekoRuntimeFile(runtimeFile || process.env.MNEKO_RUNTIME_FILE)
   const candidates = [
     explicitUiDir?.trim(),
     process.env.MNEKO_UI_DIR?.trim(),
     path.resolve(binDir, '../Resources/ui'),
     path.resolve(binDir, '../Resources/resources/ui'),
-    path.join(home, '.mneko', 'ui'),
-    '/Applications/Mneko.app/Contents/Resources/ui',
-    path.join(home, 'Applications', 'Mneko.app', 'Contents', 'Resources', 'ui'),
+    ...(runtimeFile ? [path.join(path.dirname(path.resolve(runtimeFile)), 'ui')] : []),
+    ...(isolated
+      ? []
+      : [
+          path.join(home, '.mneko', 'ui'),
+          '/Applications/Mneko.app/Contents/Resources/ui',
+          path.join(home, 'Applications', 'Mneko.app', 'Contents', 'Resources', 'ui'),
+        ]),
   ].filter((item): item is string => Boolean(item))
 
   for (const dir of candidates) {
@@ -253,13 +303,15 @@ export async function callMnekoApi<T = Record<string, unknown>>(
 }
 
 /**
- * Manages discovery and optional local-binary auto-start for the user's
- * installed Mneko sidecar without shipping or exposing any Mneko source code.
+ * Manages discovery, verified runtime installation, and optional local-binary
+ * auto-start for the user's installed Mneko sidecar without shipping or exposing
+ * any Mneko source code.
  */
 export class MnekoRuntimeManager {
   readonly worker = workerConnection()
   private owned?: ChildProcess
   private starting: Promise<MnekoDiscoveredEndpoint> | null = null
+  private installing: Promise<MnekoDiscoveredEndpoint> | null = null
   private disposed = false
   private retryAfter = 0
 
@@ -267,6 +319,10 @@ export class MnekoRuntimeManager {
 
   runtimeFile(): string {
     return this.config.runtimeFile || defaultMnekoRuntimeFile()
+  }
+
+  isInstalling(): boolean {
+    return this.installing !== null
   }
 
   async discover(theme?: 'light' | 'dark'): Promise<MnekoDiscoveredEndpoint> {
@@ -280,21 +336,64 @@ export class MnekoRuntimeManager {
   }
 
   async status(theme?: 'light' | 'dark'): Promise<MnekoClientStatus> {
-    if (this.worker) return { online: this.worker.online, runtimeFile: '', canAutoStart: false, managed: false, showConversationTab: false }
+    if (this.worker) {
+      return {
+        online: this.worker.online,
+        runtimeFile: '',
+        canAutoStart: false,
+        canInstallRuntime: false,
+        installingRuntime: false,
+        releaseUrl: MNEKO_DESKTOP_RELEASE_URL,
+        runtimeVersion: DEFAULT_MNEKO_RUNTIME_VERSION,
+        managed: false,
+        showConversationTab: false,
+      }
+    }
     const [ep, bin] = await Promise.all([
       this.discover(theme),
-      findLocalMnekoBinary(this.config.binaryPath),
+      findLocalMnekoBinary(this.config.binaryPath, false, this.runtimeFile()),
     ])
+    const canAutoStart = bin !== null
     return {
       online: ep.online,
       ...(ep.version ? { version: ep.version } : {}),
       ...(ep.embedUrl ? { embedUrl: ep.embedUrl } : {}),
       ...(ep.userId ? { userId: ep.userId } : {}),
       runtimeFile: ep.runtimeFile,
-      canAutoStart: bin !== null,
+      canAutoStart,
+      canInstallRuntime: !ep.online && !canAutoStart && isMnekoRuntimeInstallSupported(),
+      installingRuntime: this.installing !== null,
+      releaseUrl: MNEKO_DESKTOP_RELEASE_URL,
+      runtimeVersion: DEFAULT_MNEKO_RUNTIME_VERSION,
       managed: false,
-      showConversationTab: this.config.showConversationTab,
+      showConversationTab: false,
     }
+  }
+
+  async installRuntime(opts: { theme?: 'light' | 'dark' } = {}): Promise<MnekoDiscoveredEndpoint> {
+    if (this.worker) {
+      throw new Error('Task worker connection cannot install local Mneko runtime')
+    }
+    if (this.disposed) {
+      return { online: false, runtimeFile: this.runtimeFile(), managed: false }
+    }
+    if (this.installing) return this.installing
+
+    this.installing = (async () => {
+      const existing = await this.discover(opts.theme)
+      if (existing.online) return existing
+
+      const existingBin = await findLocalMnekoBinary(this.config.binaryPath, false, this.runtimeFile())
+      if (!existingBin) {
+        await installMnekoRuntime({ runtimeFile: this.runtimeFile() })
+      }
+      this.retryAfter = 0
+      return await this.ensureOnline({ theme: opts.theme, forceStart: true })
+    })().finally(() => {
+      this.installing = null
+    })
+
+    return this.installing
   }
 
   async ensureOnline(opts: { theme?: 'light' | 'dark'; forceStart?: boolean } = {}): Promise<MnekoDiscoveredEndpoint> {
@@ -329,20 +428,21 @@ export class MnekoRuntimeManager {
 
   private async spawnAndAwait(theme?: 'light' | 'dark'): Promise<MnekoDiscoveredEndpoint> {
     const runtimeFile = this.runtimeFile()
-    const bin = await findLocalMnekoBinary(this.config.binaryPath)
+    const bin = await findLocalMnekoBinary(this.config.binaryPath, false, runtimeFile)
     const offline = { online: false, runtimeFile, managed: false }
     if (!bin || this.disposed) return offline
 
     // A packaged desktop already owns its daemon, tray notifications and wake handling.
     // LaunchServices coalesces opens without activating a foreground window.
-    const bundled = process.platform === 'darwin' && !this.config.binaryPath && !process.env.MNEKO_BIN &&
+    const isolated = isIsolatedMnekoRuntimeFile(runtimeFile)
+    const bundled = !isolated && process.platform === 'darwin' && !this.config.binaryPath && !process.env.MNEKO_BIN &&
       !this.config.uiDir && !process.env.MNEKO_UI_DIR && !process.env.MNEKO_STATE_FILE &&
-      runtimeFile === path.join(os.homedir(), '.mneko', 'runtime.json') && bin.endsWith('/Mneko.app/Contents/MacOS/mnekod')
-    const dir = path.dirname(runtimeFile)
+      bin.endsWith('/Mneko.app/Contents/MacOS/mnekod')
+    const dir = path.resolve(path.dirname(runtimeFile))
     const lock = runtimeFile + '.starting'
     await fs.mkdir(dir, { recursive: true, mode: 0o700 })
     let leader = false
-    const deadline = Date.now() + 10000
+    const deadline = Date.now() + 20000
     try {
       // Different DSH profiles can start together. Only one launches the local service.
       while (Date.now() < deadline && !this.disposed) {
@@ -363,15 +463,39 @@ export class MnekoRuntimeManager {
       const existing = await this.discover(theme)
       if (existing.online || this.disposed || await hasRunningMneko(runtimeFile)) return existing
       const owned = bin === bundledPath
-      const uiDir = bundled || owned ? undefined : await findLocalMnekoUiDir(bin, this.config.uiDir)
+      const uiDir = bundled || owned ? undefined : await findLocalMnekoUiDir(bin, this.config.uiDir, runtimeFile)
       const args = bundled
         ? ['-g', '-j', path.resolve(bin, '../../..'), '--args', '--background']
         : ['-listen', '127.0.0.1:0', '-auto-token', '-runtime-file', path.resolve(runtimeFile),
             ...(uiDir ? ['-ui-dir', path.resolve(uiDir)] : [])]
       if (this.disposed || (owned && this.owned)) return offline
+
+      const homeResolved = path.resolve(os.homedir())
+      const isolateChildHome =
+        isolated &&
+        dir !== homeResolved &&
+        !dir.startsWith(homeResolved + path.sep)
+      const isolatedHomeDir = path.basename(dir) === '.mneko' ? path.dirname(dir) : dir
+      const childEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        MNEKO_EXIT_ON_STDIN_EOF: owned ? '1' : '0',
+        ...(isolated && !process.env.MNEKO_STATE_FILE
+          ? { MNEKO_STATE_FILE: path.join(dir, 'state', 'state.db') }
+          : {}),
+        ...(isolateChildHome
+          ? {
+              HOME: isolatedHomeDir,
+              ...(process.platform === 'win32' ? { USERPROFILE: isolatedHomeDir } : {}),
+            }
+          : {}),
+      }
+
       const proc = spawn(bundled ? '/usr/bin/open' : path.resolve(bin), args, {
-        detached: !owned, stdio: owned ? ['pipe', 'ignore', 'ignore'] : 'ignore', windowsHide: true,
-        cwd: path.resolve(dir), env: { ...process.env, MNEKO_EXIT_ON_STDIN_EOF: owned ? '1' : '0' },
+        detached: !owned,
+        stdio: owned ? ['pipe', 'ignore', 'ignore'] : 'ignore',
+        windowsHide: true,
+        cwd: dir,
+        env: childEnv,
       })
       let failed = false
       proc.once('error', () => { failed = true })

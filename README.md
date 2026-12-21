@@ -4,12 +4,14 @@ Local **Mneko** companion & memory bridge plugin for **DeepSeek Harness (DSH)**.
 
 ## Architecture (Zero Source Exposure)
 
-`dsh-mneko` does **not** bundle or expose any Mneko backend or frontend source code. It acts strictly as a thin local Cordis bridge to your locally installed Mneko desktop app or compiled `mnekod` binary:
+`dsh-mneko` does **not** bundle or expose any Mneko backend or frontend source code. It acts strictly as a thin, zero-dependency local Cordis bridge to your locally installed Mneko desktop app or verified `mnekod` runtime:
 
-1. **Local Runtime Discovery (`~/.mneko/runtime.json`)**: Discovers your running local `mnekod` sidecar via `~/.mneko/runtime.json`, verifies `GET /api/v1/health`, and optionally auto-starts the local compiled `mnekod` binary if offline (`autoStart: true`).
-2. **Embedded Web UI (`iframe` + `mneko:host:v1`)**:
+1. **Local Runtime Discovery & Verified One-Click Setup (`~/.mneko/runtime.json`)**:
+   - Discovers your running local `mnekod` sidecar via `~/.mneko/runtime.json`, verifies `GET /api/v1/health`, and optionally auto-starts the local `Mneko.app` or `~/.mneko/bin/mnekod` binary if offline (`autoStart: true`).
+   - When no local binary is installed yet, offers an explicit opt-in one-click installer (`/mneko-rpc` `install-runtime` with `{ confirmed: true }`) that downloads the matching release bundle and `checksums.txt` from [`mnemon-dev/mneko-release`](https://github.com/mnemon-dev/mneko-release/releases), verifies its SHA-256 digest before unpacking into `~/.mneko/bin/`, and starts the local service.
+2. **Embedded Web UI (`iframe` + `mneko:host:v1` + DSH Native Right Sidebar)**:
    - Exposes a loopback-only Host RPC channel (`/mneko-rpc`) so the browser receives an authenticated local `embedUrl` (`http://127.0.0.1:<port>/app/?host=dsh#token=...`) without touching the filesystem.
-   - Registers native DSH UI triggers in `sidebar.footer.action` and `conversation.session.header.utilities`, a docked resizable right-side panel (`shell.overlay`) that smoothly expands into the full-viewport Spatial Canvas when Mneko emits `mneko:fullscreen`, and an additive `Mneko` tab in `conversation.view`.
+   - Integrates directly with DSH's native Right Sidebar (`@deepseek-ai/dsh-client-ui-sidebar-right`, including a native **「开始 → Mneko」** guide card, split/float/fullscreen pane support, compact session header icon trigger, sidebar footer action, and `⌥M` toggle), falling back cleanly on older DSH hosts.
    - Syncs DSH dark/light theme tokens (`mneko:theme`) and active session workspace (`mneko:context`) live into the iframe.
 3. **Agent Memory Integration**:
    - Hooks DSH `agent/pre-step` on root agents (skipping subagents) to call local `POST /api/v1/wake` (`agentKind: "dsh"`) for the initial catalog.
@@ -17,7 +19,7 @@ Local **Mneko** companion & memory bridge plugin for **DeepSeek Harness (DSH)**.
 
 ## First use
 
-Install the matching Mneko desktop app or provide a local compiled service with its UI assets. The plugin first checks for a running service. With `autoStart: true`, the first agent turn or opening the panel can start it. On macOS the default installation opens in the background. Multiple windows share the service, which stays available after DSH exits. Use `autoStart: false` for manual startup.
+Install the standalone Mneko desktop app from [`mnemon-dev/mneko-release`](https://github.com/mnemon-dev/mneko-release/releases) or click **一键安装并启动本机服务** in the Mneko panel to verify and install the headless local runtime into `~/.mneko/bin/`. The plugin first checks for a running service. With `autoStart: true`, the first agent turn or opening the panel starts an installed local binary automatically. On macOS, a standalone `Mneko.app` installation opens in the background. Multiple windows share the service, which stays available after DSH exits. Use `autoStart: false` for manual startup.
 
 The first panel action enables DSH conversation history only. When Mneko has no configured model and DSH has a local `DEEPSEEK_API_KEY`, the panel offers to copy it once to Mneko's local settings. Only confirmation reads the secret. This uses the official DeepSeek endpoint and subsequent processing can consume API credits. Existing providers, custom endpoints and keys are preserved. Later changes to the DSH key do not sync.
 
@@ -31,13 +33,11 @@ Each root session receives the catalog at most once. An existing wake in the ses
 
 In **Settings → Mneko**, open topics or go directly to Mneko’s own connection and model settings. Each switch applies to the current DSH profile. The settings page remains available when the integration is off.
 
-- `enabled` controls the sidebar, conversation tab, agent hooks, tool registration and automatic service startup together. Turning it off leaves the standalone application, data and other plugins in place.
+- `enabled` controls the right-sidebar panel, triggers, agent hooks, tool registration and automatic service startup together. Turning it off leaves the standalone application, data and other plugins in place.
 - `injectMemory` supplies the topic catalog once per root session. Turn it off to use lookup tools on demand. Existing messages stay in the conversation.
-- `showConversationTab` controls the conversation tab independently of the sidebar.
 - `autoStart` allows DSH to start a local service on demand. A running Mneko service can still be used with this switch off.
 
-All four options default to on. The host configuration editor saves only the selected boolean on this plugin’s own entry. Hosts without a writable entry can display the settings read-only. The desktop frame expects an updated Mneko service that accepts the DSH application origin. If the panel cannot connect, update or restart Mneko, then reconnect from DSH.
-
+All options default to on. The host configuration editor saves only the selected boolean on this plugin’s own entry. Hosts without a writable entry can display the settings read-only. The desktop frame expects an updated Mneko service that accepts the DSH application origin. If the panel cannot connect, update or restart Mneko, then reconnect from DSH.
 
 Wake shows the existing View catalog with a short `mneko_zoom(id)` hint. With no Views it shows `mneko_recall(query)` instead. In Zoom, a directory links to its entries, thread and event details offer Zoom while narrower entries or sources remain, and partial records link to the next page. Only the last page or a result with nothing left to open offers Recall. The plugin renders those hints outside the quoted content.
 
@@ -48,6 +48,7 @@ The plugin bundles `src/agent-capabilities.json`, the same history boundary and 
 ## Build & Test
 
 ```bash
+npm run typecheck
 npm run build
 npm test
 ```
@@ -55,13 +56,17 @@ npm test
 ## Install into a Local DSH Profile
 
 ```bash
-dsh plugin --profile web add /path/to/dsh-mneko
+dsh plugin --profile web add dsh-mneko@alpha
 ```
 
-Then toggle Mneko from the DSH sidebar footer, the session header `Mneko` pill, the `Mneko` conversation view tab, or press `⌥M`.
+Then open Mneko from DSH's Right Sidebar (**开始 → Mneko**), the compact session header icon, the sidebar footer action, or press `⌥M`.
 
 ### Optional Mnemon workbench
 
-The separate local extension `dsh-mnemon-source-mneko` adds conversation topics to the Mnemon workbench. It resolves a DSH workspace ID to its path and calls the local `topics` RPC. This RPC returns topic IDs and display metadata and excludes archived Views, raw source envelopes, task bodies, credentials and workspace fields. Workers cannot browse the catalog.
+The official Mnemon source plugin `dsh-mnemon-source-mneko` adds conversation topics and one-click connection controls to the Mnemon workbench (**记忆系统 → Mneko**). It resolves a DSH workspace ID to its path and calls the local `topics` RPC. This RPC returns topic IDs and display metadata and excludes archived Views, raw source envelopes, task bodies, credentials and workspace fields. Workers cannot browse the catalog.
 
-Selecting a topic sends the cancelable `dsh-mneko:open` event with `detail.viewId`. The bridge opens its companion and passes that View to the embedded Mneko app. The optional Cite action appends the number and title to the current draft. The standalone companion keeps working without this extension.
+Selecting a topic sends the cancelable `dsh-mneko:open` event with `detail.viewId`. The bridge opens the native Right Sidebar `mneko` tab and passes that View to the embedded Mneko app. The optional Cite action appends the number and title to the current draft. The standalone companion keeps working without this extension.
+
+## License
+
+MIT

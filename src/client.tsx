@@ -7,11 +7,16 @@ import clientCss from './client.css'
 
 export const inject = ['slots', 'connection']
 
+export const MNEKO_SIDEBAR_RIGHT_TAB_ID = 'dsh-mneko/panel' as const
+export const MNEKO_SIDEBAR_RIGHT_KIND = 'mneko' as const
+
 const STYLE_TAG_ID = `${MNEKO_PLUGIN_ID}/client.css`
 const WIDTH_STORAGE_KEY = 'dsh-mneko:panel-width'
 const DEFAULT_PANEL_WIDTH = 440
 const MIN_PANEL_WIDTH = 360
 const MAX_PANEL_WIDTH = 680
+
+export type MnekoNavigationParams = { viewId: string } | { pane: 'settings' | 'topics' }
 
 interface ClientRpcHandle {
   call(channel: string, endpoint: string, payload: unknown, signal?: AbortSignal): Promise<MnekoRpcResult<unknown>>
@@ -22,9 +27,83 @@ interface SlotRegistryLike {
   register(options: Record<string, unknown>, component: React.ComponentType<any>): () => void
 }
 
+interface ObservableSnapshotLike<T> {
+  getSnapshot(): T
+  subscribe(listener: () => void): () => void
+}
+
+interface SidebarRightGuideEntryLike {
+  readonly id: string
+  readonly order: number
+  readonly title: () => string
+  readonly description?: () => string
+  readonly icon?: React.ComponentType<{ size?: number | string; className?: string }>
+}
+
+interface SidebarRightTabDefinitionLike {
+  readonly id: string
+  readonly kind: string
+  readonly keepMounted?: boolean
+  readonly title: (address: string) => string
+  readonly guide?: readonly SidebarRightGuideEntryLike[]
+}
+
+interface SidebarRightTabRegistryLike {
+  register(definition: SidebarRightTabDefinitionLike): () => void
+}
+
+interface SidebarRightTabRecordLike {
+  readonly id: string
+  readonly kind: string
+  readonly title: string
+}
+
+interface SidebarRightControllerLike {
+  readonly mounted?: ObservableSnapshotLike<string | undefined>
+  readonly openTabs?: ObservableSnapshotLike<readonly unknown[]>
+  openTab(kind: string, options?: { params?: unknown; replaceTab?: string; paneId?: string; preferNewPane?: boolean; revealIfOpened?: boolean }): void
+  active?(): SidebarRightTabRecordLike | undefined
+  isExpanded?(): boolean
+  toggleExpanded?(): void
+  focusedTarget?(element?: Element | null): unknown
+  commandTarget?(element?: Element | null): unknown
+  toggleFullscreen?(target?: unknown): void
+}
+
+interface SidebarRightTabInfoLike {
+  readonly sidebar: {
+    readonly expanded: boolean
+    readonly fullscreen: boolean
+  }
+  readonly panel: {
+    readonly id: string
+  }
+  readonly tab: SidebarRightTabRecordLike & {
+    readonly visible: boolean
+    readonly navigation: {
+      readonly address: string
+      readonly params: unknown
+      readonly revision: number
+    }
+    readonly actions?: {
+      bindCommands?(commands: { refresh?: () => void }): () => void
+      close?(): void
+    }
+  }
+}
+
+interface LocaleServiceLike {
+  readonly language?: string
+  readonly current?: ObservableSnapshotLike<string>
+}
+
 interface DshClientContextLike {
   slots: SlotRegistryLike
   connection: { rpc: ClientRpcHandle }
+  sidebarRight?: SidebarRightControllerLike
+  sidebarRightTabs?: SidebarRightTabRegistryLike
+  locale?: LocaleServiceLike
+  get?(name: string): unknown
   on(event: string, listener: (...args: any[]) => void): () => void
   effect(callback: () => (() => void) | void, label?: string): () => void
 }
@@ -58,12 +137,47 @@ interface MnekoUiSnapshot {
   fullscreen: boolean
   hasOpened: boolean
   width: number
-  selection?: { viewId: string } | { pane: 'settings' | 'topics' }
+  selection?: MnekoNavigationParams
   saving?: MnekoPreferenceKey
   preferenceError?: string
   status: MnekoClientStatus | null
   starting: boolean
+  installing: boolean
   statusError?: string
+}
+
+function isZhLocale(ctx?: DshClientContextLike): boolean {
+  const ctxLang = ctx?.locale?.current?.getSnapshot?.() ?? ctx?.locale?.language
+  if (typeof ctxLang === 'string' && ctxLang.trim()) {
+    return ctxLang.trim().toLowerCase().startsWith('zh')
+  }
+  if (typeof document !== 'undefined') {
+    const docLang = document.documentElement?.lang?.trim()
+    if (docLang) return docLang.toLowerCase().startsWith('zh')
+  }
+  if (typeof navigator !== 'undefined' && typeof navigator.language === 'string' && navigator.language.trim()) {
+    return navigator.language.trim().toLowerCase().startsWith('zh')
+  }
+  return true
+}
+
+function MnekoGuideIcon({ size = 24, className }: { size?: number | string; className?: string }) {
+  const numeric = typeof size === 'number' ? size : Number(size)
+  const px = Number.isFinite(numeric) && numeric > 0 ? numeric : 24
+  return <MnekoMark size={px} className={className} />
+}
+
+function parseNavigationParams(raw: unknown): MnekoNavigationParams | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const detail = raw as { viewId?: unknown; pane?: unknown }
+  if (typeof detail.viewId === 'string') {
+    const trimmed = detail.viewId.trim()
+    if (trimmed && trimmed.length <= 512) return { viewId: trimmed }
+  }
+  if (detail.pane === 'settings' || detail.pane === 'topics') {
+    return { pane: detail.pane }
+  }
+  return undefined
 }
 
 function clampWidth(px: number): number {
@@ -161,13 +275,118 @@ export class MnekoUiController {
     width: readStoredWidth(),
     status: null,
     starting: false,
+    installing: false,
   }
   private readonly listeners = new Set<() => void>()
   private refreshInFlight: Promise<void> | null = null
   private pollTimer: ReturnType<typeof setInterval> | null = null
+  private sidebarRight: SidebarRightControllerLike | null = null
+  private pendingMountUnsub: (() => void) | null = null
   private disposed = false
 
   constructor(private readonly rpc: ClientRpcHandle) {}
+
+  attachSidebarRight(sidebarRight: SidebarRightControllerLike | null): () => void {
+    this.sidebarRight = sidebarRight
+    const syncOpenState = () => {
+      if (!this.sidebarRight) return
+      const isOpen = Boolean(this.sidebarRight.isExpanded?.() && this.sidebarRight.active?.()?.kind === MNEKO_SIDEBAR_RIGHT_KIND)
+      if (this.state.open !== isOpen) {
+        this.update({ open: isOpen })
+      }
+    }
+    const unsubMounted = sidebarRight?.mounted?.subscribe?.(syncOpenState)
+    const unsubTabs = sidebarRight?.openTabs?.subscribe?.(syncOpenState)
+    syncOpenState()
+    return () => {
+      unsubMounted?.()
+      unsubTabs?.()
+      this.clearPendingMountOpen()
+      if (this.sidebarRight === sidebarRight) {
+        this.sidebarRight = null
+      }
+    }
+  }
+
+  hasNativeSidebar(): boolean {
+    return this.sidebarRight !== null
+  }
+
+  isPanelOpen(): boolean {
+    if (this.sidebarRight) {
+      return Boolean(this.sidebarRight.isExpanded?.() && this.sidebarRight.active?.()?.kind === MNEKO_SIDEBAR_RIGHT_KIND)
+    }
+    return this.state.open
+  }
+
+  private clearPendingMountOpen(): void {
+    if (this.pendingMountUnsub) {
+      const fn = this.pendingMountUnsub
+      this.pendingMountUnsub = null
+      fn()
+    }
+  }
+
+  private openNativeTab(params?: MnekoNavigationParams): void {
+    const sr = this.sidebarRight
+    if (!sr) return
+    this.clearPendingMountOpen()
+
+    const commitOpen = () => {
+      try {
+        sr.openTab(MNEKO_SIDEBAR_RIGHT_KIND, params ? { params } : undefined)
+        this.update({ open: true, hasOpened: true, selection: params })
+      } catch {}
+    }
+
+    if (!sr.mounted || sr.mounted.getSnapshot() !== undefined) {
+      commitOpen()
+      return
+    }
+
+    this.update({ selection: params })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const unsub = sr.mounted.subscribe(() => {
+      if (sr.mounted?.getSnapshot() === undefined) return
+      this.clearPendingMountOpen()
+      commitOpen()
+    })
+    timer = setTimeout(() => {
+      this.clearPendingMountOpen()
+    }, 3000)
+    this.pendingMountUnsub = () => {
+      if (timer) clearTimeout(timer)
+      unsub()
+    }
+  }
+
+  navigateOrToggle = (params?: MnekoNavigationParams): void => {
+    if (this.state.status?.preferences?.enabled === false) return
+    if (this.sidebarRight) {
+      const sr = this.sidebarRight
+      const hasSessionMounted = !sr.mounted || sr.mounted.getSnapshot() !== undefined
+      if (!params && hasSessionMounted && sr.isExpanded?.() && sr.active?.()?.kind === MNEKO_SIDEBAR_RIGHT_KIND) {
+        this.clearPendingMountOpen()
+        sr.toggleExpanded?.()
+        this.update({ open: false, fullscreen: false })
+        return
+      }
+      this.openNativeTab(params)
+      void this.refresh(true)
+      return
+    }
+    if (!params && this.state.open) {
+      this.close()
+      return
+    }
+    this.update({
+      open: true,
+      hasOpened: true,
+      ...(params && 'pane' in params ? { fullscreen: false } : {}),
+      selection: params,
+    })
+    void this.refresh(true)
+  }
 
   useHostModel = async (confirm: boolean): Promise<boolean> => {
     const reply = await this.rpc.call(MNEKO_RPC_CHANNEL, confirm ? 'use-deepseek' : 'model-offer', confirm ? { confirmed: true } : {})
@@ -187,21 +406,28 @@ export class MnekoUiController {
   }
 
   toggle = (): void => {
-    if (this.state.open) {
-      this.close()
-    } else {
-      this.open()
-    }
+    this.navigateOrToggle()
   }
 
   open = (viewId?: string): void => {
     if (this.state.status?.preferences?.enabled === false) return
-    this.update({ open: true, hasOpened: true, selection: viewId ? { viewId } : undefined })
+    const params: MnekoNavigationParams | undefined = viewId ? { viewId } : undefined
+    if (this.sidebarRight) {
+      this.openNativeTab(params)
+      void this.refresh(true)
+      return
+    }
+    this.update({ open: true, hasOpened: true, selection: params })
     void this.refresh(true)
   }
 
   openPage = (pane: 'settings' | 'topics'): void => {
     if (this.state.status?.preferences?.enabled === false) return
+    if (this.sidebarRight) {
+      this.openNativeTab({ pane })
+      void this.refresh(true)
+      return
+    }
     this.update({ open: true, hasOpened: true, fullscreen: false, selection: { pane } })
     void this.refresh(true)
   }
@@ -226,6 +452,10 @@ export class MnekoUiController {
   }
 
   close = (): void => {
+    this.clearPendingMountOpen()
+    if (this.sidebarRight && this.sidebarRight.isExpanded?.() && this.sidebarRight.active?.()?.kind === MNEKO_SIDEBAR_RIGHT_KIND) {
+      this.sidebarRight.toggleExpanded?.()
+    }
     this.update({ open: false, fullscreen: false })
   }
 
@@ -272,7 +502,7 @@ export class MnekoUiController {
   }
 
   startLocal = async (): Promise<void> => {
-    if (this.disposed || this.state.starting) return
+    if (this.disposed || this.state.starting || this.state.installing) return
     this.update({ starting: true, statusError: undefined })
     try {
       const theme = isDarkThemeActive() ? 'dark' : 'light'
@@ -301,22 +531,87 @@ export class MnekoUiController {
     }
   }
 
+  installLocal = async (): Promise<void> => {
+    if (this.disposed || this.state.installing || this.state.starting || this.state.status?.installingRuntime) return
+    this.update({ installing: true, statusError: undefined })
+    try {
+      const theme = isDarkThemeActive() ? 'dark' : 'light'
+      const res = await this.rpc.call(MNEKO_RPC_CHANNEL, 'install-runtime', { confirmed: true, theme })
+      if (this.disposed) return
+      if (res.ok && res.value && typeof res.value === 'object') {
+        const status = res.value as MnekoClientStatus
+        this.update({
+          status,
+          installing: false,
+          statusError: status.online ? undefined : (status.error || '未能安装并启动本机 Mneko 服务。'),
+        })
+      } else {
+        this.update({
+          installing: false,
+          statusError: !res.ok ? (res.error?.message || '安装本机 Mneko 服务失败') : '安装本机 Mneko 服务失败',
+        })
+      }
+    } catch (err) {
+      if (!this.disposed) {
+        this.update({
+          installing: false,
+          statusError: err instanceof Error ? err.message : String(err),
+        })
+      }
+    }
+  }
+
   startBackgroundProbe(): () => void {
     void this.refresh(true)
     this.pollTimer = setInterval(() => {
-      if (this.disposed) return
+      if (this.disposed || this.state.installing || this.state.starting) return
       if (!this.state.status?.online && this.state.status?.preferences?.enabled !== false) {
         void this.refresh()
       }
     }, 15000)
     return () => {
       this.disposed = true
+      this.clearPendingMountOpen()
       if (this.pollTimer) {
         clearInterval(this.pollTimer)
         this.pollTimer = null
       }
     }
   }
+}
+
+function renderInstallActions(
+  status: MnekoClientStatus | null,
+  installing: boolean,
+  starting: boolean,
+  onInstall: () => void,
+): React.ReactNode {
+  if (!status || status.online || status.canAutoStart || !status.canInstallRuntime) return null
+  const busy = installing || starting || status.installingRuntime
+  return (
+    <>
+      <button
+        type="button"
+        className="dsh-mneko-btn-primary"
+        disabled={busy}
+        onClick={onInstall}
+        data-testid="dsh-mneko-install-btn"
+      >
+        {busy ? '正在安装并启动本机服务…' : '一键安装并启动本机服务'}
+      </button>
+      {status.releaseUrl ? (
+        <a
+          className="dsh-mneko-btn-ghost dsh-mneko-link-btn"
+          href={status.releaseUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          data-testid="dsh-mneko-release-link"
+        >
+          下载独立桌面端
+        </a>
+      ) : null}
+    </>
+  )
 }
 
 function HostModelOffer({ controller }: { controller: MnekoUiController }) {
@@ -357,16 +652,17 @@ function MnekoSidebarFooterAction({
   const snap = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot)
   if (snap.status?.preferences?.enabled === false) return null
   const online = Boolean(snap.status?.online)
+  const isOpen = controller.isPanelOpen()
   const label = online ? 'Mneko（已连接）' : 'Mneko'
 
   return (
     <button
       type="button"
-      className={`dsh-mneko-footer-btn ${wide ? '' : 'is-rail'} ${snap.open ? 'is-open' : ''}`}
+      className={`dsh-mneko-footer-btn ${wide ? '' : 'is-rail'} ${isOpen ? 'is-open' : ''}`}
       onClick={controller.toggle}
       title={`${label} (⌥M)`}
       aria-label={label}
-      aria-pressed={snap.open}
+      aria-pressed={isOpen}
       data-testid="dsh-mneko-sidebar-btn"
     >
       <span className="dsh-mneko-footer-icon">
@@ -387,20 +683,130 @@ function MnekoHeaderUtility({ controller }: { controller: MnekoUiController }) {
   const snap = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot)
   if (snap.status?.preferences?.enabled === false) return null
   const online = Boolean(snap.status?.online)
+  const isOpen = controller.isPanelOpen()
 
   return (
     <button
       type="button"
-      className={`dsh-mneko-header-pill ${snap.open ? 'is-open' : ''}`}
+      className={`dsh-mneko-header-btn ${isOpen ? 'is-open' : ''}`}
       onClick={controller.toggle}
       title="打开或收起 Mneko (⌥M)"
       aria-label={online ? 'Mneko（已连接）' : 'Mneko'}
-      aria-pressed={snap.open}
+      aria-pressed={isOpen}
       data-testid="dsh-mneko-header-btn"
     >
-      <span className={`dsh-mneko-status-dot ${online ? 'is-online' : ''}`} />
-      <MnekoMark size={19} />
+      <MnekoMark size={17} />
+      {online ? <span className="dsh-mneko-header-dot" /> : null}
     </button>
+  )
+}
+
+function MnekoRightSidebarTabTitle({
+  useTabInfo,
+}: {
+  controller?: MnekoUiController
+  useTabInfo?: () => SidebarRightTabInfoLike
+}) {
+  const info = useTabInfo?.()
+  return (
+    <span className="dsh-mneko-tab-title" data-testid="dsh-mneko-tab-title">
+      <MnekoMark size={14} />
+      <span>{info?.tab?.title || 'Mneko'}</span>
+    </span>
+  )
+}
+
+function MnekoRightSidebarTab({
+  controller,
+  sidebarRight,
+  useTabInfo,
+  sessionId,
+  useSessions,
+  useWorkspaces,
+}: {
+  controller: MnekoUiController
+  sidebarRight?: SidebarRightControllerLike
+  useTabInfo?: () => SidebarRightTabInfoLike
+  sessionId?: string
+  useSessions?: SelectorHook<SessionListLike>
+  useWorkspaces?: SelectorHook<WorkspaceListLike>
+}) {
+  const snap = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot)
+  const theme = useDshTheme()
+  const info = useTabInfo?.()
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const frameRef = useRef<MnekoEmbedFrameHandle | null>(null)
+
+  const sessions = useSessions ? useSessions(s => s) : undefined
+  const workspaces = useWorkspaces ? useWorkspaces(w => w) : undefined
+  const workspace = useMemo(
+    () => resolveActiveWorkspace(sessions, workspaces, sessionId),
+    [sessions, workspaces, sessionId],
+  )
+
+  const navRevision = info?.tab?.navigation?.revision ?? 0
+  const navParams = info?.tab?.navigation?.params
+  const selection = useMemo(() => {
+    const parsed = parseNavigationParams(navParams)
+    return parsed ?? snap.selection
+  }, [navRevision, navParams, snap.selection])
+
+  useEffect(() => {
+    return info?.tab?.actions?.bindCommands?.({
+      refresh: () => { void controller.refresh(true) },
+    })
+  }, [info?.tab?.actions, controller])
+
+  useEffect(() => {
+    if (info?.tab?.visible !== false) {
+      void controller.refresh(true)
+    }
+  }, [controller, info?.tab?.visible])
+
+  const sidebarFullscreen = info?.sidebar?.fullscreen
+  useEffect(() => {
+    if (typeof sidebarFullscreen !== 'boolean') return
+    frameRef.current?.setMode(sidebarFullscreen ? 'field' : 'companion')
+  }, [sidebarFullscreen])
+
+  const onFullscreenChange = useCallback((wantFullscreen: boolean) => {
+    if (!sidebarRight?.toggleFullscreen) return
+    if (typeof sidebarFullscreen === 'boolean' && sidebarFullscreen === wantFullscreen) return
+    const target =
+      sidebarRight.focusedTarget?.(containerRef.current) ??
+      sidebarRight.commandTarget?.(containerRef.current) ??
+      sidebarRight.commandTarget?.(null)
+    if (target !== undefined) {
+      sidebarRight.toggleFullscreen(target)
+    } else if (!sidebarRight.commandTarget) {
+      sidebarRight.toggleFullscreen()
+    }
+  }, [sidebarRight, sidebarFullscreen])
+
+  const embedUrl = snap.status?.online ? (snap.status.embedUrl ?? null) : null
+  const installing = Boolean(snap.installing || snap.status?.installingRuntime)
+  const installActions = renderInstallActions(snap.status, installing, snap.starting, controller.installLocal)
+
+  return (
+    <div ref={containerRef} className="dsh-mneko-rightbar-body" data-testid="dsh-mneko-rightbar-tab">
+      <MnekoEmbedFrame
+        ref={frameRef}
+        modelOffer={<HostModelOffer controller={controller} />}
+        embedUrl={embedUrl}
+        dark={theme.dark}
+        themeVars={theme.vars}
+        selection={selection}
+        workspace={workspace}
+        canAutoStart={Boolean(snap.status?.canAutoStart)}
+        starting={snap.starting}
+        installing={installing}
+        installActions={installActions}
+        statusError={snap.statusError}
+        onStartLocal={controller.startLocal}
+        onRetryDiscover={() => void controller.refresh(true)}
+        onFullscreenChange={onFullscreenChange}
+      />
+    </div>
   )
 }
 
@@ -459,16 +865,11 @@ function MnekoOverlaySurface({
       if (e.key === 'Escape' && snap.open && snap.fullscreen) {
         e.preventDefault()
         exitFullscreen()
-        return
-      }
-      if (e.altKey && !e.metaKey && !e.ctrlKey && e.code === 'KeyM') {
-        e.preventDefault()
-        controller.toggle()
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [snap.open, snap.fullscreen, exitFullscreen, controller, snap.status?.preferences?.enabled])
+  }, [snap.open, snap.fullscreen, exitFullscreen, snap.status?.preferences?.enabled])
 
   const onResizeStart = useCallback((ev: React.PointerEvent<HTMLDivElement>) => {
     if (snap.fullscreen) return
@@ -494,6 +895,8 @@ function MnekoOverlaySurface({
   if ((!snap.open && !snap.hasOpened) || snap.status?.preferences?.enabled === false) return null
 
   const embedUrl = snap.status?.online ? (snap.status.embedUrl ?? null) : null
+  const installing = Boolean(snap.installing || snap.status?.installingRuntime)
+  const installActions = renderInstallActions(snap.status, installing, snap.starting, controller.installLocal)
 
   return (
     <>
@@ -552,6 +955,8 @@ function MnekoOverlaySurface({
             workspace={activeWorkspace}
             canAutoStart={Boolean(snap.status?.canAutoStart)}
             starting={snap.starting}
+            installing={installing}
+            installActions={installActions}
             statusError={snap.statusError}
             onStartLocal={controller.startLocal}
             onRetryDiscover={() => void controller.refresh(true)}
@@ -560,47 +965,6 @@ function MnekoOverlaySurface({
         </div>
       </aside>
     </>
-  )
-}
-
-function MnekoConversationTab({
-  controller,
-  sessionId,
-  useSessions,
-  useWorkspaces,
-}: {
-  controller: MnekoUiController
-  sessionId?: string
-  useSessions?: SelectorHook<SessionListLike>
-  useWorkspaces?: SelectorHook<WorkspaceListLike>
-}) {
-  const snap = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot)
-  const theme = useDshTheme()
-  const sessions = useSessions ? useSessions(s => s) : undefined
-  const workspaces = useWorkspaces ? useWorkspaces(w => w) : undefined
-  const workspace = useMemo(
-    () => resolveActiveWorkspace(sessions, workspaces, sessionId),
-    [sessions, workspaces, sessionId],
-  )
-  const embedUrl = snap.status?.online ? (snap.status.embedUrl ?? null) : null
-
-  useEffect(() => { void controller.refresh(true) }, [controller])
-
-  return (
-    <div className="dsh-mneko-tab-view" data-testid="dsh-mneko-conv-tab">
-      <MnekoEmbedFrame
-        modelOffer={<HostModelOffer controller={controller} />}
-        embedUrl={embedUrl}
-        dark={theme.dark}
-        themeVars={theme.vars}
-        workspace={workspace}
-        canAutoStart={Boolean(snap.status?.canAutoStart)}
-        starting={snap.starting}
-        statusError={snap.statusError}
-        onStartLocal={controller.startLocal}
-        onRetryDiscover={() => void controller.refresh(true)}
-      />
-    </div>
   )
 }
 
@@ -625,17 +989,35 @@ export function apply(ctx: DshClientContextLike): void {
 
   const controller = new MnekoUiController(ctx.connection.rpc)
   ctx.effect(() => controller.startBackgroundProbe(), 'dsh-mneko: runtime discovery')
+
   ctx.effect(() => {
+    if (typeof window === 'undefined') return
     const onOpen = (event: Event) => {
       if (controller.getSnapshot().status?.preferences?.enabled === false) return
-      const id = (event as CustomEvent).detail?.viewId
-      if (id != null && (typeof id !== 'string' || !id || id.length > 512)) return
-      controller.open(id)
+      const detail = (event as CustomEvent).detail
+      const rawViewId = detail?.viewId
+      const rawPane = detail?.pane
+      if (rawViewId != null && (typeof rawViewId !== 'string' || !rawViewId.trim() || rawViewId.length > 512)) return
+      if (rawPane != null && rawPane !== 'settings' && rawPane !== 'topics') return
+      const params = parseNavigationParams(detail)
+      controller.navigateOrToggle(params)
       event.preventDefault()
     }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (controller.getSnapshot().status?.preferences?.enabled === false) return
+      if (e.altKey && !e.metaKey && !e.ctrlKey && e.code === 'KeyM') {
+        e.preventDefault()
+        controller.toggle()
+      }
+    }
     window.addEventListener('dsh-mneko:open', onOpen)
-    return () => window.removeEventListener('dsh-mneko:open', onOpen)
-  }, 'dsh-mneko: open topic from Mnemon')
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('dsh-mneko:open', onOpen)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, 'dsh-mneko: open topic & shortcut')
+
   ctx.on('connection/reset', () => {
     void controller.refresh()
   })
@@ -664,18 +1046,6 @@ export function apply(ctx: DshClientContextLike): void {
     ),
   )
 
-  ctx.slots.inject('shell.overlay', () =>
-    ctx.slots.register(
-      {
-        name: 'shell.overlay',
-        id: 'mneko',
-        order: 35,
-        inject: () => ({ controller }),
-      },
-      MnekoOverlaySurface,
-    ),
-  )
-
   ctx.slots.inject('settings.section', () => ctx.slots.register({
     name: 'settings.section', id: 'mneko', order: 30, label: () => 'Mneko', inject: () => ({ controller }),
   }, MnekoSettings))
@@ -683,23 +1053,111 @@ export function apply(ctx: DshClientContextLike): void {
     name: 'settings.section.icon', id: 'mneko',
   }, MnekoSettingsIcon))
 
-  // Removing the slot also removes its tab label. Returning null from the
-  // component alone would leave a blank, selectable tab in the view switcher.
-  ctx.slots.inject('conversation.view', () => {
-    let remove: (() => void) | undefined
-    const sync = () => {
-      const status = controller.getSnapshot().status
-      if (status?.showConversationTab && status.preferences?.enabled !== false) {
-        remove ??= ctx.slots.register({
-          name: 'conversation.view', id: 'mneko', order: 30, label: () => 'Mneko', inject: () => ({ controller }),
-        }, MnekoConversationTab)
-      } else if (remove) {
-        remove()
-        remove = undefined
+  // Prefer DSH 0.2.1+ Native Right Sidebar (`@deepseek-ai/dsh-client-ui-sidebar-right`).
+  // Fall back to `shell.overlay` only on older DSH hosts without `sidebarRightTabs`.
+  ctx.effect(() => {
+    let cleanupSurface: (() => void) | undefined
+    let activeMode: 'native' | 'overlay' | 'disabled' | null = null
+
+    const resolveServices = () => {
+      const sidebarRightTabs = (ctx.sidebarRightTabs ?? ctx.get?.('sidebarRightTabs')) as SidebarRightTabRegistryLike | undefined
+      const sidebarRight = (ctx.sidebarRight ?? ctx.get?.('sidebarRight')) as SidebarRightControllerLike | undefined
+      return sidebarRightTabs && sidebarRight ? { sidebarRightTabs, sidebarRight } : null
+    }
+
+    const reconcileSurface = () => {
+      const enabled = controller.getSnapshot().status?.preferences?.enabled !== false
+      if (!enabled) {
+        if (activeMode !== 'disabled') {
+          cleanupSurface?.()
+          cleanupSurface = undefined
+          activeMode = 'disabled'
+        }
+        return
+      }
+      const native = resolveServices()
+      if (native) {
+        if (activeMode === 'native') return
+        cleanupSurface?.()
+        const { sidebarRightTabs, sidebarRight } = native
+        const detachController = controller.attachSidebarRight(sidebarRight)
+        const disposeType = sidebarRightTabs.register({
+          id: MNEKO_SIDEBAR_RIGHT_TAB_ID,
+          kind: MNEKO_SIDEBAR_RIGHT_KIND,
+          keepMounted: true,
+          title: () => 'Mneko',
+          guide: [
+            {
+              id: MNEKO_SIDEBAR_RIGHT_KIND,
+              order: 45,
+              title: () => 'Mneko',
+              description: () => (isZhLocale(ctx) ? '浏览对话主题、原文脉络与交办任务' : 'Browse conversation topics, source threads, and tasks'),
+              icon: MnekoGuideIcon,
+            },
+          ],
+        })
+        const disposeTabBody = ctx.slots.inject('sidebar.right.pane.tab', () =>
+          ctx.slots.register(
+            {
+              name: 'sidebar.right.pane.tab',
+              key: MNEKO_SIDEBAR_RIGHT_TAB_ID,
+              inject: () => ({ controller, sidebarRight }),
+            },
+            MnekoRightSidebarTab,
+          ),
+        )
+        const disposeTabTitle = ctx.slots.inject('sidebar.right.pane.tab.title', () =>
+          ctx.slots.register(
+            {
+              name: 'sidebar.right.pane.tab.title',
+              key: MNEKO_SIDEBAR_RIGHT_TAB_ID,
+              inject: () => ({ controller }),
+            },
+            MnekoRightSidebarTabTitle,
+          ),
+        )
+        activeMode = 'native'
+        cleanupSurface = () => {
+          disposeTabTitle()
+          disposeTabBody()
+          disposeType()
+          detachController()
+        }
+      } else {
+        if (activeMode === 'overlay') return
+        cleanupSurface?.()
+        const disposeOverlay = ctx.slots.inject('shell.overlay', () =>
+          ctx.slots.register(
+            {
+              name: 'shell.overlay',
+              id: 'mneko',
+              order: 35,
+              inject: () => ({ controller }),
+            },
+            MnekoOverlaySurface,
+          ),
+        )
+        activeMode = 'overlay'
+        cleanupSurface = () => {
+          disposeOverlay()
+        }
       }
     }
-    const off = controller.subscribe(sync)
-    sync()
-    return () => { off(); remove?.() }
-  })
+
+    reconcileSurface()
+    const unsubStatus = controller.subscribe(reconcileSurface)
+    const unsubService = ctx.on('internal/service', (serviceName: unknown) => {
+      if (serviceName === 'sidebarRight' || serviceName === 'sidebarRightTabs') {
+        activeMode = null
+        reconcileSurface()
+      }
+    })
+
+    return () => {
+      unsubService()
+      unsubStatus()
+      cleanupSurface?.()
+      cleanupSurface = undefined
+    }
+  }, 'dsh-mneko: right sidebar integration')
 }
