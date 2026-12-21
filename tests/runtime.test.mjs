@@ -819,6 +819,15 @@ test('prerelease metadata, release target matrix, and HTTPS/loopback URL policy'
   assert.deepEqual(pkg.bugs, { url: 'https://github.com/Grivn/dsh-mneko/issues' })
   assert.deepEqual(pkg.files, ['lib', 'cordis.patch.yml', 'README.md', 'LICENSE'])
   assert.equal(pkg.dependencies, undefined)
+  assert.deepEqual(pkg.peerDependencies, {
+    '@deepseek-ai/cordis': '^4.0.1 || >=4.2.0-alpha.1 <5.0.0-0',
+    react: '^18.2.0 || ^19.0.0',
+    'react-dom': '^18.2.0 || ^19.0.0',
+  })
+  assert.deepEqual(pkg.peerDependenciesMeta, {
+    react: { optional: true },
+    'react-dom': { optional: true },
+  })
   assert.equal(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-sidebar-right'), true)
 
   assert.equal(DEFAULT_MNEKO_RUNTIME_VERSION, 'v0.1.0-alpha.1')
