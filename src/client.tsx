@@ -95,6 +95,8 @@ interface SidebarRightTabInfoLike {
 interface LocaleServiceLike {
   readonly language?: string
   readonly current?: ObservableSnapshotLike<string>
+  getLocale?(): { readonly active?: string }
+  getSnapshot?(): { readonly active?: string } | string
 }
 
 interface DshClientContextLike {
@@ -146,8 +148,27 @@ interface MnekoUiSnapshot {
   statusError?: string
 }
 
+const CORDIS_ISOLATE = Symbol.for('cordis.isolate')
+
+function getOptionalService<T>(ctx: { get?(name: string): unknown } | undefined, name: string): T | undefined {
+  if (!ctx) return undefined
+  if (typeof ctx.get === 'function') {
+    const value = ctx.get(name) as T | undefined
+    if (value !== undefined) return value
+    if (CORDIS_ISOLATE in (ctx as object)) {
+      return Object.prototype.hasOwnProperty.call(ctx, name)
+        ? ((ctx as Record<string, unknown>)[name] as T | undefined)
+        : undefined
+    }
+  }
+  return (ctx as Record<string, unknown>)[name] as T | undefined
+}
+
 function isZhLocale(ctx?: DshClientContextLike): boolean {
-  const ctxLang = ctx?.locale?.current?.getSnapshot?.() ?? ctx?.locale?.language
+  const locale = getOptionalService<LocaleServiceLike>(ctx, 'locale')
+  const snap = locale?.getLocale?.() ?? locale?.getSnapshot?.()
+  const snapLang = typeof snap === 'string' ? snap : snap?.active
+  const ctxLang = snapLang ?? locale?.current?.getSnapshot?.() ?? locale?.language
   if (typeof ctxLang === 'string' && ctxLang.trim()) {
     return ctxLang.trim().toLowerCase().startsWith('zh')
   }
@@ -1060,8 +1081,8 @@ export function apply(ctx: DshClientContextLike): void {
     let activeMode: 'native' | 'overlay' | 'disabled' | null = null
 
     const resolveServices = () => {
-      const sidebarRightTabs = (ctx.sidebarRightTabs ?? ctx.get?.('sidebarRightTabs')) as SidebarRightTabRegistryLike | undefined
-      const sidebarRight = (ctx.sidebarRight ?? ctx.get?.('sidebarRight')) as SidebarRightControllerLike | undefined
+      const sidebarRightTabs = getOptionalService<SidebarRightTabRegistryLike>(ctx, 'sidebarRightTabs')
+      const sidebarRight = getOptionalService<SidebarRightControllerLike>(ctx, 'sidebarRight')
       return sidebarRightTabs && sidebarRight ? { sidebarRightTabs, sidebarRight } : null
     }
 

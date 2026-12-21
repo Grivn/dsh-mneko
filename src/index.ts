@@ -73,6 +73,22 @@ interface CordisHostContext extends DshHostContextLike {
   effect?(callback: () => (() => void) | void): () => void
 }
 
+const CORDIS_ISOLATE = Symbol.for('cordis.isolate')
+
+function getOptionalService<T>(ctx: { get?(name: string): unknown } | undefined, name: string): T | undefined {
+  if (!ctx) return undefined
+  if (typeof ctx.get === 'function') {
+    const value = ctx.get(name) as T | undefined
+    if (value !== undefined) return value
+    if (CORDIS_ISOLATE in (ctx as object)) {
+      return Object.prototype.hasOwnProperty.call(ctx, name)
+        ? ((ctx as Record<string, unknown>)[name] as T | undefined)
+        : undefined
+    }
+  }
+  return (ctx as Record<string, unknown>)[name] as T | undefined
+}
+
 function parseTheme(payload: unknown): 'light' | 'dark' | undefined {
   if (!payload || typeof payload !== 'object') return undefined
   const theme = (payload as { theme?: unknown }).theme
@@ -256,13 +272,13 @@ export function apply(rawCtx: unknown, rawConfig: Partial<MnekoPluginConfig> = {
 
   const mountRpc = (targetCtx: CordisHostContext) => {
     if (runtime.worker) return
-    const webServer = targetCtx.get?.('webServer')
+    const webServer = getOptionalService(targetCtx, 'webServer')
     const scopedCtx = webServer !== undefined && typeof targetCtx.extend === 'function'
       ? targetCtx.extend({ webServer })
       : targetCtx
-    const conn = scopedCtx.connection ?? scopedCtx.get?.('connection')
+    const conn = getOptionalService<{ rpc?: ConnectionRpcHandle }>(scopedCtx, 'connection')
     if (!conn?.rpc || typeof conn.rpc.handle !== 'function') return
-    const disposeRpc = conn.rpc.handle(MNEKO_RPC_CHANNEL, createMnekoRpcHandler(runtime, () => targetCtx.get('credentials'), preferences), {
+    const disposeRpc = conn.rpc.handle(MNEKO_RPC_CHANNEL, createMnekoRpcHandler(runtime, () => getOptionalService<HostCredentials>(targetCtx, 'credentials'), preferences), {
       authority: 'loopback',
     })
     if (typeof targetCtx.effect === 'function') {

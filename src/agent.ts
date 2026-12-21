@@ -50,7 +50,7 @@ export interface DshToolExecution {
 
 export interface DshHostContextLike {
   on(event: string, listener: (...args: any[]) => any): () => void
-  get(name: string): any
+  get?(name: string): any
   agents?: {
     roots(): Iterable<DshAgentLike>
   }
@@ -60,6 +60,22 @@ export interface DshHostContextLike {
   systemPrompt?: {
     section(definition: { name: string; order: number; text: string | ((ctx: unknown) => string) }): (() => void) | void
   }
+}
+
+const CORDIS_ISOLATE = Symbol.for('cordis.isolate')
+
+function getOptionalService<T>(ctx: { get?(name: string): unknown } | undefined, name: string): T | undefined {
+  if (!ctx) return undefined
+  if (typeof ctx.get === 'function') {
+    const value = ctx.get(name) as T | undefined
+    if (value !== undefined) return value
+    if (CORDIS_ISOLATE in (ctx as object)) {
+      return Object.prototype.hasOwnProperty.call(ctx, name)
+        ? ((ctx as Record<string, unknown>)[name] as T | undefined)
+        : undefined
+    }
+  }
+  return (ctx as Record<string, unknown>)[name] as T | undefined
 }
 
 function isSubagent(agent: DshAgentLike | undefined): boolean {
@@ -271,7 +287,7 @@ export function attachMnekoAgentLifecycle(
   })
 
   try {
-    const agents = ctx.agents ?? ctx.get('agents')
+    const agents = getOptionalService<DshHostContextLike['agents']>(ctx, 'agents')
     if (agents && typeof agents.roots === 'function') {
       for (const agent of agents.roots()) installAgent(agent)
     }
@@ -307,7 +323,7 @@ export function registerMnekoTools(
   runtime: MnekoRuntimeManager,
   config: MnekoPluginConfig,
 ): () => void {
-  const tools = ctx.tools ?? ctx.get('tools')
+  const tools = getOptionalService<DshHostContextLike['tools']>(ctx, 'tools')
   if (!tools || typeof tools.register !== 'function') return () => {}
 
   const unregisterFns: Array<() => void> = []
@@ -399,7 +415,7 @@ export function registerMnekoRoutingGuidance(
   config: MnekoPluginConfig,
 ): () => void {
   if (!config.routingGuidance) return () => {}
-  const sp = ctx.systemPrompt ?? ctx.get('systemPrompt')
+  const sp = getOptionalService<DshHostContextLike['systemPrompt']>(ctx, 'systemPrompt')
   if (!sp || typeof sp.section !== 'function') return () => {}
 
   const dispose = sp.section({

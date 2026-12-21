@@ -12,14 +12,14 @@ interface ProfileEditor {
 }
 interface PreferenceContext {
   fiber?: { entry?: PluginEntry }
-  get(name: string): unknown
+  get?(name: string): unknown
 }
 
 export function profilePreferences(ctx: PreferenceContext, config: MnekoPluginConfig) {
   const entry = ctx.fiber?.entry
   function currentEditor() {
     if (!entry || entry.options?.name !== MNEKO_PLUGIN_ID) return
-    const service = ctx.get?.('configEditor') as ProfileEditor | undefined
+    const service = (typeof ctx.get === 'function' ? ctx.get('configEditor') : undefined) as ProfileEditor | undefined
     if (typeof service?.edit === 'function' && typeof service.entries === 'function' && service.entries().includes(entry)) return service
   }
   return {

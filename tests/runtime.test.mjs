@@ -811,7 +811,7 @@ function buildTarGz(entries) {
 test('prerelease metadata, release target matrix, and HTTPS/loopback URL policy', async () => {
   const pkg = JSON.parse(await fs.readFile(path.join(ROOT, 'package.json'), 'utf8'))
   assert.equal(pkg.name, 'dsh-mneko')
-  assert.equal(pkg.version, '0.1.0-alpha.1')
+  assert.equal(pkg.version, '0.1.0-alpha.2')
   assert.equal(pkg.license, 'MIT')
   assert.deepEqual(pkg.publishConfig, { access: 'public', tag: 'alpha' })
   assert.deepEqual(pkg.repository, { type: 'git', url: 'git+https://github.com/Grivn/dsh-mneko.git' })
@@ -829,6 +829,7 @@ test('prerelease metadata, release target matrix, and HTTPS/loopback URL policy'
     'react-dom': { optional: true },
   })
   assert.equal(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-sidebar-right'), true)
+  assert.equal(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-locale'), true)
 
   assert.equal(DEFAULT_MNEKO_RUNTIME_VERSION, 'v0.1.0-alpha.1')
   assert.equal(DEFAULT_MNEKO_RELEASE_BASE_URL, 'https://github.com/mnemon-dev/mneko-release/releases/download/v0.1.0-alpha.1')
