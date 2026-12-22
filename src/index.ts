@@ -1,6 +1,6 @@
 import { profilePreferences } from './preferences.ts'
 import { topicIndex } from './topics.ts'
-import { attachMnekoAgentLifecycle, registerMnekoRoutingGuidance, registerMnekoTools, type DshHostContextLike } from './agent.ts'
+import { attachMnekoAgentLifecycle, registerMnekoCommands, registerMnekoRoutingGuidance, registerMnekoTools, type DshHostContextLike } from './agent.ts'
 import {
   DEFAULT_MNEKO_RELEASE_BASE_URL,
   DEFAULT_MNEKO_RUNTIME_VERSION,
@@ -332,6 +332,24 @@ export function apply(rawCtx: unknown, rawConfig: Partial<MnekoPluginConfig> = {
       })
     } else {
       mountTools(ctx)
+    }
+
+    if (!runtime.worker) {
+      const mountCommands = (targetCtx: CordisHostContext) => {
+        const disposeCommands = registerMnekoCommands(targetCtx, runtime, config)
+        if (typeof targetCtx.effect === 'function') {
+          targetCtx.effect(() => disposeCommands)
+        } else {
+          targetCtx.on('dispose', disposeCommands)
+        }
+      }
+      if (typeof ctx.inject === 'function') {
+        ctx.inject(['commands'], subCtx => {
+          mountCommands(subCtx)
+        })
+      } else {
+        mountCommands(ctx)
+      }
     }
   }
 

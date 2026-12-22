@@ -257,6 +257,7 @@ test('dsh-mneko host plugin mounts inside a real @deepseek-ai/cordis Context bot
   try {
     const rpcChannels = new Map()
     const registeredTools = []
+    const registeredCommands = new Map()
     const promptSections = []
     let agentHookInstalled = false
 
@@ -293,6 +294,12 @@ test('dsh-mneko host plugin mounts inside a real @deepseek-ai/cordis Context bot
         return () => {}
       },
     })
+    fullCtx.provide('commands', {
+      register(def) {
+        registeredCommands.set(def.name, def)
+        return () => registeredCommands.delete(def.name)
+      },
+    })
     fullCtx.provide('systemPrompt', {
       section(def) {
         promptSections.push(def.name)
@@ -307,7 +314,8 @@ test('dsh-mneko host plugin mounts inside a real @deepseek-ai/cordis Context bot
 
     assert.equal(cordisErrors.length, 0, `unexpected Cordis errors: ${cordisErrors.map(String).join('; ')}`)
     assert.equal(rpcChannels.has(hostPlugin.MNEKO_RPC_CHANNEL), true)
-    assert.deepEqual(registeredTools.sort(), ['mneko_recall', 'mneko_zoom'])
+    assert.deepEqual(registeredTools.sort(), ['mneko_recall', 'mneko_swarm', 'mneko_zoom'])
+    assert.deepEqual([...registeredCommands.keys()], ['mneko-swarm'])
     assert.deepEqual(promptSections, ['mneko:routing'])
     assert.equal(agentHookInstalled, true)
 

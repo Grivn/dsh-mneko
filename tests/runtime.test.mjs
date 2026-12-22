@@ -318,7 +318,7 @@ test('apply wires RPC channel, agent pre-step wake injection, and thin proxy too
     assert.equal(rpcEntry.options.authority, 'loopback')
 
     // Verify thin tools + routing prompt section registered
-    assert.deepEqual([...registeredTools.keys()].sort(), ['mneko_recall', 'mneko_zoom'])
+    assert.deepEqual([...registeredTools.keys()].sort(), ['mneko_recall', 'mneko_swarm', 'mneko_zoom'])
     assert.equal(promptSections.length, 1)
     assert.equal(promptSections[0].name, 'mneko:routing')
     assert.doesNotMatch(promptSections[0].text, /mneko_(note|remember|forget|workers|invoke)|delegate|permit/i)
@@ -640,7 +640,7 @@ test('settings edit only a known boolean on the mounted plugin and preserve unre
   const saved = { autoStart: false, injectMemory: false, timeoutMs: 1610, extra: { opt: 7 } }
   const host = settingsHost(saved)
   assert.equal(host.deps.includes('agents'), false)
-  assert.equal(host.tools.length, 2)
+  assert.equal(host.tools.length, 3)
   assert.doesNotMatch(host.sections[0].text, /Wake/i)
   assert.doesNotMatch(host.tools.find(t => t.name === 'mneko_zoom').description, /Wake/i)
   const change = (key, value) => host.rpc('set-preference', { key, value, binaryPath: '/ignored', id: 'other' })

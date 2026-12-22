@@ -30,6 +30,9 @@ interface DshDerivMessageLike {
 
 export interface DshAgentLike {
   id: string
+  status?: 'idle' | 'running' | string
+  followup?(message: DshUserMessageLike): void
+  steer?(message: DshUserMessageLike): void
   session?: {
     deriveMessages?(): readonly DshDerivMessageLike[]
     header?: {
@@ -41,6 +44,23 @@ export interface DshAgentLike {
   ctx: {
     on(event: string, listener: (...args: any[]) => any, options?: { prepend?: boolean }): () => void
   }
+}
+
+export interface DshCommandInvocation {
+  agent: DshAgentLike
+  rawInput: string
+  signal: AbortSignal
+}
+
+export type DshCommandResult =
+  | { kind: 'success'; text?: string }
+  | { kind: 'error'; text: string }
+
+export interface DshCommandDefinition {
+  name: string
+  description: string
+  input?: { hint: string }
+  handler(invocation: DshCommandInvocation): DshCommandResult | Promise<DshCommandResult>
 }
 
 export interface DshToolExecution {
@@ -56,6 +76,9 @@ export interface DshHostContextLike {
   }
   tools?: {
     register(definition: Record<string, unknown>): (() => void) | void
+  }
+  commands?: {
+    register(definition: DshCommandDefinition): (() => void) | void
   }
   systemPrompt?: {
     section(definition: { name: string; order: number; text: string | ((ctx: unknown) => string) }): (() => void) | void
@@ -333,9 +356,10 @@ export function registerMnekoTools(
   }
 
   const callLocal = async (
-    route: 'zoom' | 'recall',
+    route: 'zoom' | 'recall' | 'swarm',
     payload: Record<string, unknown>,
     exec: DshToolExecution,
+    overrideTimeoutMs?: number,
   ): Promise<Record<string, unknown>> => {
     const ep = await runtime.ensureOnline()
     if (!ep.online || !ep.apiUrl) {
@@ -344,7 +368,7 @@ export function registerMnekoTools(
     }
     const cwd = agentCwd(exec.agent)
     const sessionId = exec.agent?.id
-    const active = ep.managedReadWrite && exec.agent ? readingTurns.get(exec.agent) : undefined
+    const active = route !== 'swarm' && ep.managedReadWrite && exec.agent ? readingTurns.get(exec.agent) : undefined
     if (active) active.used = true
     return callMnekoApi<Record<string, unknown>>(
       ep,
@@ -356,7 +380,7 @@ export function registerMnekoTools(
         ...(active ? { turnId: active.turnId, userQuestion: active.userQuestion } : {}),
         ...payload,
       },
-      { caller: 'agent', timeoutMs: config.timeoutMs, signal: exec.signal },
+      { caller: 'agent', timeoutMs: overrideTimeoutMs ?? config.timeoutMs, signal: exec.signal },
     )
   }
 
@@ -405,9 +429,243 @@ export function registerMnekoTools(
     presentResult: () => ({ card: 'generic', title: 'Mneko recall complete' }),
   })
 
+  if (!runtime.worker) {
+    register({
+      name: 'mneko_swarm',
+      description:
+        'Orchestrate Mneko native heterogeneous ACP swarms across installed coding agents (claude-agent-acp, codex-acp, dsh-acp, gemini-acp, antigravity-acp, opencode-acp, etc.). Each writer gets an isolated Git worktree, verifier members run automatically on a combined trial-merge checkout once after-dependencies settle, coordination uses a 0-LLM structured Blackboard delta, and merge integrates verified branches atomically without pushing.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['profiles', 'list', 'status', 'init', 'spawn', 'publish', 'delta', 'wait', 'steer', 'merge', 'close'],
+            description: 'Swarm operation to execute.',
+          },
+          swarmId: { type: 'string', description: 'Target swarm ID (optional for status/delta/wait/merge/close when only one active swarm exists in workspace).' },
+          title: { type: 'string', description: 'Concise swarm title (for init or publish).' },
+          goal: { type: 'string', description: 'High-level swarm objective (for init).' },
+          viewRef: { type: 'string', description: 'Optional Mneko View anchor such as "#2" (for init).' },
+          contract: { type: 'string', description: 'Shared interface contract, file ownership boundaries, and acceptance checks (for init).' },
+          members: {
+            type: 'array',
+            description: 'Heterogeneous ACP workers to spawn (for init or spawn).',
+            items: {
+              type: 'object',
+              properties: {
+                name: { type: 'string', description: 'Unique lowercase member handle (e.g. "backend", "frontend", "verifier").' },
+                role: { type: 'string', description: 'Member role: "writer" (default), "verifier", or "researcher".' },
+                profile: { type: 'string', description: 'ACP profile ID from profiles action (e.g. "claude-agent-acp", "codex-acp", "dsh-acp", "gemini-acp").' },
+                targetHost: { type: 'string', description: 'Optional paired cluster host name or deviceId for remote shared/read-only execution.' },
+                mode: { type: 'string', enum: ['worktree', 'verify', 'read-only', 'shared'], description: 'Workspace isolation mode (defaults to "worktree" for writers and "verify" for verifiers).' },
+                modelId: { type: 'string', description: 'Optional model override for the ACP profile.' },
+                after: { type: 'array', items: { type: 'string' }, description: 'Upstream member names that must complete before this member auto-starts.' },
+                inspect: { type: 'array', items: { type: 'string' }, description: 'Writer member names whose commits are combined in verify mode (defaults to after).' },
+                brief: { type: 'string', description: 'Self-contained assignment brief for this member.' },
+              },
+              required: ['name', 'brief'],
+            },
+          },
+          name: { type: 'string', description: 'Target member name (for steer, or single-member spawn).' },
+          prompt: { type: 'string', description: 'Follow-up delta instructions (for steer) or body text (for publish).' },
+          kind: { type: 'string', enum: ['contract', 'claim', 'delivery', 'verdict', 'decision'], description: 'Blackboard entry kind (for publish).' },
+          status: { type: 'string', description: 'Optional status filter (for list) or verdict status (for publish).' },
+          since: { type: 'number', description: 'Optional blackboard sequence cursor override (for delta or wait).' },
+          timeoutMs: { type: 'number', description: 'Event-driven wait timeout in milliseconds (default 30000, max 120000, for wait).' },
+          memberNames: { type: 'array', items: { type: 'string' }, description: 'Optional subset of writer member names to merge (for merge).' },
+          squash: { type: 'boolean', description: 'Squash commits per writer branch when merging (default false).' },
+          force: { type: 'boolean', description: 'Force merge even if a verifier requested changes (default false).' },
+          reason: { type: 'string', description: 'Optional closing reason (for close).' },
+        },
+        required: ['action'],
+      },
+      output: { schema: JSON_OBJECT_OUTPUT, render: (_args: unknown, value: unknown) => renderToolResult(value) },
+      execute: async (args: Record<string, unknown>, exec: DshToolExecution) => {
+        if (isSubagent(exec.agent)) {
+          throw new Error('mneko_swarm orchestration is reserved for the root coordinator session.')
+        }
+        const action = String(args.action || '').trim().toLowerCase()
+        let timeoutMs = Math.max(config.timeoutMs, 45000)
+        if (action === 'wait') {
+          const rawWait = typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs) ? args.timeoutMs : 30000
+          const clamped = Math.min(Math.max(rawWait, 1000), 120000)
+          timeoutMs = clamped + 15000
+        }
+        return callLocal('swarm', args, exec, timeoutMs)
+      },
+      presentCall: (args: { action?: string; title?: string; swarmId?: string; name?: string }) => ({
+        card: 'generic',
+        title: `Mneko Swarm · ${args.action || 'status'}`,
+        kind: 'execute',
+        rawInput: [args.swarmId, args.name, args.title].filter(Boolean).join(' · ') || args.action || 'swarm',
+      }),
+      presentResult: () => ({ card: 'generic', title: 'Mneko Swarm updated' }),
+    })
+  }
+
   return () => {
     for (const stop of unregisterFns.reverse()) stop()
   }
+}
+
+function buildCoordinatorSwarmKickoffPrompt(goal: string, profilesSummary: string): string {
+  return [
+    `User invoked /mneko-swarm with goal:`,
+    goal,
+    '',
+    'Act directly as the Foreground Coordinator in this conversation using the `mneko_swarm` tool:',
+    '1. Decompose the goal into parallel writer scopes with disjoint file ownership where possible, plus a downstream `verifier` (`role: "verifier", mode: "verify", after: [...]`) assigned to a strong review/test ACP profile.',
+    '2. Call `mneko_swarm` (`action: "init"`) with a concise `title`, `goal`, shared `contract` (interfaces, file boundaries, acceptance tests), and initial `members` (or follow with `action: "spawn"`).',
+    '3. Wait event-driven via `mneko_swarm` (`action: "wait"`, `timeoutMs: 45000`) — never spin in shell sleep loops. Surface any pending tool permissions to the user.',
+    '4. If the verifier reports `CHANGES_REQUESTED` or `CONFLICT`, steer the responsible writer via `action: "steer"` and wait again.',
+    '5. Once settled and verified (`readyToMerge: true`), run `action: "merge"` (never push to remote unless explicitly asked), run `action: "close"`, and report a concise synthesis.',
+    '',
+    profilesSummary ? `Current host ACP profiles:\n${profilesSummary}` : '',
+  ].filter(Boolean).join('\n')
+}
+
+export function registerMnekoCommands(
+  ctx: DshHostContextLike,
+  runtime: MnekoRuntimeManager,
+  config: MnekoPluginConfig,
+): () => void {
+  if (runtime.worker) return () => {}
+  const commands = getOptionalService<DshHostContextLike['commands']>(ctx, 'commands')
+  if (!commands || typeof commands.register !== 'function') return () => {}
+
+  const dispose = commands.register({
+    name: 'mneko-swarm',
+    description: '启动或管理 Mneko 原生跨异构 ACP 编队（Claude / Codex / DSH / Gemini 等多智能体协同）',
+    input: {
+      hint: '[status | profiles | merge [swarmId] | close [swarmId] | <编队目标>]',
+    },
+    handler: async (invocation: DshCommandInvocation): Promise<DshCommandResult> => {
+      const ep = await runtime.ensureOnline()
+      if (!ep.online || !ep.apiUrl) {
+        return {
+          kind: 'error',
+          text: '本机 Mneko 守护进程未就绪。请先在右侧栏 Mneko 面板安装或启动运行时后重试。',
+        }
+      }
+      const cwd = agentCwd(invocation.agent)
+      const sessionId = invocation.agent?.id
+      const basePayload = {
+        ...(sessionId ? { windowId: sessionId, sessionId } : {}),
+        ...(cwd ? { cwd } : {}),
+        agentKind: 'dsh',
+      }
+      const raw = (invocation.rawInput || '').trim()
+      const spaceIdx = raw.search(/\s/u)
+      const verb = (spaceIdx < 0 ? raw : raw.slice(0, spaceIdx)).toLowerCase()
+      const rest = spaceIdx < 0 ? '' : raw.slice(spaceIdx).trim()
+
+      try {
+        if (raw === '' || verb === 'status' || verb === 'list') {
+          if (verb === 'status' && rest) {
+            const st = await callMnekoApi<{ text?: string }>(
+              ep,
+              'swarm',
+              { ...basePayload, action: 'status', swarmId: rest },
+              { caller: 'agent', timeoutMs: Math.max(config.timeoutMs, 15000), signal: invocation.signal },
+            )
+            return { kind: 'success', text: st.text || 'Swarm status loaded.' }
+          }
+          const [prof, list] = await Promise.all([
+            callMnekoApi<{ text?: string }>(
+              ep,
+              'swarm',
+              { ...basePayload, action: 'profiles' },
+              { caller: 'agent', timeoutMs: Math.max(config.timeoutMs, 15000), signal: invocation.signal },
+            ),
+            callMnekoApi<{ text?: string }>(
+              ep,
+              'swarm',
+              { ...basePayload, action: 'list' },
+              { caller: 'agent', timeoutMs: Math.max(config.timeoutMs, 15000), signal: invocation.signal },
+            ),
+          ])
+          return {
+            kind: 'success',
+            text: [
+              prof.text?.trim(),
+              '',
+              list.text?.trim(),
+              '',
+              '用法：/mneko-swarm <编队任务目标> | /mneko-swarm profiles | /mneko-swarm status [swarmId] | /mneko-swarm merge [swarmId] | /mneko-swarm close [swarmId]',
+            ].filter(Boolean).join('\n'),
+          }
+        }
+
+        if (verb === 'profiles' && !rest) {
+          const prof = await callMnekoApi<{ text?: string }>(
+            ep,
+            'swarm',
+            { ...basePayload, action: 'profiles' },
+            { caller: 'agent', timeoutMs: Math.max(config.timeoutMs, 15000), signal: invocation.signal },
+          )
+          return { kind: 'success', text: prof.text || 'No ACP profiles found.' }
+        }
+
+        if (verb === 'merge' && (!rest || /^swarm-[a-z0-9_-]+$/i.test(rest))) {
+          const merged = await callMnekoApi<{ ok?: boolean; text?: string; error?: string }>(
+            ep,
+            'swarm',
+            { ...basePayload, action: 'merge', ...(rest ? { swarmId: rest } : {}) },
+            { caller: 'agent', timeoutMs: 45000, signal: invocation.signal },
+          )
+          if (merged.ok === false) {
+            return { kind: 'error', text: merged.error || merged.text || '合并冲突，工作区已回滚。' }
+          }
+          return { kind: 'success', text: merged.text || '已完成编队分支合并。' }
+        }
+
+        if (verb === 'close' && (!rest || /^swarm-[a-z0-9_-]+$/i.test(rest))) {
+          const closed = await callMnekoApi<{ text?: string }>(
+            ep,
+            'swarm',
+            { ...basePayload, action: 'close', ...(rest ? { swarmId: rest } : {}) },
+            { caller: 'agent', timeoutMs: 30000, signal: invocation.signal },
+          )
+          return { kind: 'success', text: closed.text || '已结束编队。' }
+        }
+
+        const prof = await callMnekoApi<{ text?: string }>(
+          ep,
+          'swarm',
+          { ...basePayload, action: 'profiles' },
+          { caller: 'agent', timeoutMs: Math.min(config.timeoutMs, 8000), signal: invocation.signal },
+        ).catch(() => ({ text: '' }))
+
+        const kickoffMessage: DshUserMessageLike = {
+          id: randomUUID(),
+          role: 'user',
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: buildCoordinatorSwarmKickoffPrompt(raw, prof.text || '') }],
+        }
+        if (invocation.agent.status === 'running' && typeof invocation.agent.steer === 'function') {
+          invocation.agent.steer(kickoffMessage)
+        } else if (typeof invocation.agent.followup === 'function') {
+          invocation.agent.followup(kickoffMessage)
+        } else {
+          return {
+            kind: 'error',
+            text: '当前宿主会话不支持自动派发协调回合，请直接在对话中要求助手调用 mneko_swarm 工具。',
+          }
+        }
+        return {
+          kind: 'success',
+          text: `已启动 /mneko-swarm 异构 ACP 编队：${raw}`,
+        }
+      } catch (err) {
+        return {
+          kind: 'error',
+          text: err instanceof Error ? err.message : String(err),
+        }
+      }
+    },
+  })
+
+  return typeof dispose === 'function' ? dispose : () => {}
 }
 
 export function registerMnekoRoutingGuidance(
