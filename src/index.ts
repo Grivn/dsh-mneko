@@ -12,6 +12,12 @@ import {
   type MnekoRpcResult,
 } from './protocol.ts'
 import { MnekoRuntimeManager, callMnekoApi } from './runtime.ts'
+import {
+  DshMnekoLlmBridge,
+  type DshAgentsServiceLike,
+  type DshDefaultModelService,
+  type DshHostLlmService,
+} from './llm-bridge.ts'
 
 export {
   DEFAULT_MNEKO_CONFIG,
@@ -54,6 +60,7 @@ export {
   hasRunningMneko,
   MnekoRuntimeManager,
 } from './runtime.ts'
+export { DshMnekoLlmBridge } from './llm-bridge.ts'
 
 export const name = MNEKO_PLUGIN_ID
 export const inject: string[] = []
@@ -119,7 +126,12 @@ async function hostModelSetup(runtime: MnekoRuntimeManager, getCredentials: () =
   return (result.snapshot ?? result).llmReady === true
 }
 
-export function createMnekoRpcHandler(runtime: MnekoRuntimeManager, getCredentials: () => HostCredentials | undefined = () => undefined, preferences?: ReturnType<typeof profilePreferences>) {
+export function createMnekoRpcHandler(
+  runtime: MnekoRuntimeManager,
+  getCredentials: () => HostCredentials | undefined = () => undefined,
+  preferences?: ReturnType<typeof profilePreferences>,
+  llmBridge?: DshMnekoLlmBridge,
+) {
   return async (endpoint: string, payload: unknown): Promise<MnekoRpcResult<unknown>> => {
     const clean = endpoint.replace(/^\/+/, '')
     const theme = parseTheme(payload)
@@ -185,6 +197,9 @@ export function createMnekoRpcHandler(runtime: MnekoRuntimeManager, getCredentia
         const ep = await runtime.installRuntime({ theme })
         const status = await runtime.status(theme)
         const online = ep.online || status.online
+        if (online && llmBridge) {
+          await llmBridge.syncToMneko(runtime, { force: true, enableHostSource: true })
+        }
         return {
           ok: true,
           value: {
@@ -212,6 +227,9 @@ export function createMnekoRpcHandler(runtime: MnekoRuntimeManager, getCredentia
       if (clean === 'status' || clean === 'discover' || clean === 'connect') {
         if (clean === 'connect') await runtime.ensureOnline({ theme })
         const status = await runtime.status(theme)
+        if (status.online && llmBridge) {
+          void llmBridge.syncToMneko(runtime, { enableHostSource: clean === 'connect' })
+        }
         return {
           ok: true,
           value: {
@@ -225,6 +243,9 @@ export function createMnekoRpcHandler(runtime: MnekoRuntimeManager, getCredentia
         const ep = await runtime.ensureOnline({ theme, forceStart: true })
         const status = await runtime.status(theme)
         const online = ep.online || status.online
+        if (online && llmBridge) {
+          await llmBridge.syncToMneko(runtime, { force: true, enableHostSource: true })
+        }
         return {
           ok: true,
           value: {
@@ -260,8 +281,16 @@ export function apply(rawCtx: unknown, rawConfig: Partial<MnekoPluginConfig> = {
   const config = resolveMnekoConfig(rawConfig)
   const runtime = new MnekoRuntimeManager(config)
   const preferences = profilePreferences(ctx, config)
+  const llmBridge = runtime.worker
+    ? undefined
+    : new DshMnekoLlmBridge({
+        getLlm: () => getOptionalService<DshHostLlmService>(ctx, 'llm'),
+        getDefaultModel: () => getOptionalService<DshDefaultModelService>(ctx, 'agentDefaultModel'),
+        getAgents: () => getOptionalService<DshAgentsServiceLike>(ctx, 'agents'),
+      })
 
   const cleanup = () => {
+    llmBridge?.dispose()
     runtime.dispose()
   }
   if (typeof ctx.effect === 'function') {
@@ -278,9 +307,11 @@ export function apply(rawCtx: unknown, rawConfig: Partial<MnekoPluginConfig> = {
       : targetCtx
     const conn = getOptionalService<{ rpc?: ConnectionRpcHandle }>(scopedCtx, 'connection')
     if (!conn?.rpc || typeof conn.rpc.handle !== 'function') return
-    const disposeRpc = conn.rpc.handle(MNEKO_RPC_CHANNEL, createMnekoRpcHandler(runtime, () => getOptionalService<HostCredentials>(targetCtx, 'credentials'), preferences), {
-      authority: 'loopback',
-    })
+    const disposeRpc = conn.rpc.handle(
+      MNEKO_RPC_CHANNEL,
+      createMnekoRpcHandler(runtime, () => getOptionalService<HostCredentials>(targetCtx, 'credentials'), preferences, llmBridge),
+      { authority: 'loopback' },
+    )
     if (typeof targetCtx.effect === 'function') {
       targetCtx.effect(() => () => { void disposeRpc?.() })
     } else {
@@ -298,6 +329,28 @@ export function apply(rawCtx: unknown, rawConfig: Partial<MnekoPluginConfig> = {
 
   // Retain only the settings RPC when disabled. No agent hooks, tools or guidance.
   if (!config.enabled) return
+
+  if (llmBridge) {
+    const syncBridgeIfEnabled = (force = false) => {
+      if (preferences.read().enabled === false) return
+      llmBridge.invalidateSyncCache()
+      void llmBridge.syncToMneko(runtime, { force, enableHostSource: true })
+    }
+    const disposeAdapterListener = typeof ctx.on === 'function'
+      ? ctx.on('llm/adapters-updated', () => syncBridgeIfEnabled(true))
+      : undefined
+    if (disposeAdapterListener) {
+      if (typeof ctx.effect === 'function') ctx.effect(() => disposeAdapterListener)
+      else ctx.on('dispose', disposeAdapterListener)
+    }
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['llm'], () => {
+        syncBridgeIfEnabled(false)
+      })
+    } else {
+      syncBridgeIfEnabled(false)
+    }
+  }
 
   if (config.injectMemory && !runtime.worker?.binding?.suppliedWake && runtime.worker?.online !== false) {
     const mountLifecycle = (targetCtx: CordisHostContext) => {

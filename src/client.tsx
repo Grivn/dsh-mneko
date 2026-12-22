@@ -813,7 +813,6 @@ function MnekoRightSidebarTab({
     <div ref={containerRef} className="dsh-mneko-rightbar-body" data-testid="dsh-mneko-rightbar-tab">
       <MnekoEmbedFrame
         ref={frameRef}
-        modelOffer={<HostModelOffer controller={controller} />}
         embedUrl={embedUrl}
         dark={theme.dark}
         themeVars={theme.vars}
@@ -969,7 +968,6 @@ function MnekoOverlaySurface({
           {dragging ? <div className="dsh-mneko-drag-shield" /> : null}
           <MnekoEmbedFrame
             ref={frameRef}
-            modelOffer={<HostModelOffer controller={controller} />}
             embedUrl={embedUrl}
             dark={theme.dark}
             themeVars={theme.vars}
