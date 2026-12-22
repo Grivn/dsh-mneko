@@ -13,8 +13,11 @@ export function MnekoSettings({ controller, close }: { controller: MnekoUiContro
   const prefs = status?.preferences
   const on = prefs?.enabled ?? true
   const online = Boolean(status?.online)
+  const appInstalled = online || Boolean(status?.appInstalled || status?.canAutoStart)
+  const currentVer = status?.appVersion || status?.version
   const installing = Boolean(snap.installing || status?.installingRuntime)
-  const waiting = Boolean(saving || snap.starting || installing)
+  const waiting = Boolean(saving || snap.starting || installing || snap.checkingUpdate)
+  const updateInfo = snap.updateInfo
 
   useEffect(() => { void controller.refresh() }, [controller])
 
@@ -36,14 +39,24 @@ export function MnekoSettings({ controller, close }: { controller: MnekoUiContro
       <div className="dsh-mneko-preferences">
         <div className="dsh-mneko-option dsh-mneko-connection">
           <span className="dsh-mneko-identity"><MnekoMark size={26} /><strong>Mneko</strong></span>
-          <span role="status">{!status ? '正在检测' : !on ? '已关闭' : online ? '已连接' : installing ? '正在安装本机服务…' : '未连接'}
-            {online && status?.version && <span className="dsh-mneko-version">v{status.version}</span>}
+          <span role="status">{!status ? '正在检测' : !on ? '已关闭' : online ? '已连接' : installing ? '正在安装并启动…' : appInstalled ? '未启动' : '未安装桌面端'}
+            {currentVer && <span className="dsh-mneko-version">v{currentVer.replace(/^v/i, '')}</span>}
           </span>
           {on && online && <button type="button" onClick={() => enter(false)}>打开主题</button>}
+          {on && appInstalled && updateInfo?.updateAvailable && updateInfo.canAutoInstall && (
+            <button type="button" disabled={waiting} onClick={controller.installLocal}>
+              {installing ? '更新中…' : `更新至 v${updateInfo.latestVersion}`}
+            </button>
+          )}
+          {on && appInstalled && (
+            <button type="button" disabled={waiting} onClick={() => void controller.checkUpdate(false)}>
+              {snap.checkingUpdate ? '检查中…' : snap.updateChecked && updateInfo && !updateInfo.updateAvailable ? '已是最新' : '检查更新'}
+            </button>
+          )}
           {on && !online && status?.canAutoStart && <button type="button" disabled={waiting} onClick={controller.startLocal}>{snap.starting ? '启动中…' : '启动 Mneko'}</button>}
           {on && !online && !status?.canAutoStart && status?.canInstallRuntime && (
             <button type="button" disabled={waiting} onClick={controller.installLocal}>
-              {installing ? '安装中…' : '一键安装并启动本机服务'}
+              {installing ? '正在安装并启动…' : '安装并启动'}
             </button>
           )}
           {on && !online && !status?.canAutoStart && !status?.canInstallRuntime && <button type="button" disabled={waiting} onClick={() => void controller.refresh()}>重新检测</button>}

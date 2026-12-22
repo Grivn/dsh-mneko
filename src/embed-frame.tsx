@@ -163,8 +163,8 @@ export const MnekoEmbedFrame = React.forwardRef<MnekoEmbedFrameHandle, MnekoEmbe
           <div className="dsh-mneko-offline-title">连接本地 Mneko</div>
           <div className="dsh-mneko-offline-desc">
             {installActions
-              ? '尚未检测到本地 Mneko，可一键校验安装并启动本机服务，或下载独立桌面端。'
-              : '启动 Mneko 桌面端或本地服务后，即可在此查看各台设备上的进展和原始对话。'}
+              ? '尚未安装本机 Mneko 桌面端，点击下方按钮即可自动下载安装并启动。'
+              : '本机 Mneko 桌面端尚未运行，启动后即可在此查看会话主题与进展。'}
           </div>
           {statusError ? <div className="dsh-mneko-offline-err">{statusError}</div> : null}
           <div className="dsh-mneko-offline-actions">
@@ -175,7 +175,7 @@ export const MnekoEmbedFrame = React.forwardRef<MnekoEmbedFrameHandle, MnekoEmbe
                 disabled={busy}
                 onClick={onStartLocal}
               >
-                {starting ? '正在启动本地 Mneko…' : '启动本地 Mneko'}
+                {starting ? '正在启动…' : '启动 Mneko'}
               </button>
             ) : installActions}
             {onRetryDiscover ? (

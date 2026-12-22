@@ -813,7 +813,7 @@ function buildTarGz(entries) {
 test('release metadata, release target matrix, and HTTPS/loopback URL policy', async () => {
   const pkg = JSON.parse(await fs.readFile(path.join(ROOT, 'package.json'), 'utf8'))
   assert.equal(pkg.name, 'dsh-mneko')
-  assert.equal(pkg.version, '1.1.0')
+  assert.equal(pkg.version, '1.1.1')
   assert.equal(pkg.license, 'MIT')
   assert.deepEqual(pkg.publishConfig, { access: 'public', tag: 'latest' })
   assert.deepEqual(pkg.repository, { type: 'git', url: 'git+https://github.com/Grivn/dsh-mneko.git' })
@@ -1621,6 +1621,7 @@ test('apply auto-starts by default and fails closed (unregisters tools/guidance 
     assert.equal(statusRes.value.online, false)
     assert.equal(statusRes.value.effectiveEnabled, false)
     assert.equal(statusRes.value.startupFailed, true)
+    assert.equal(statusRes.value.error, undefined, 'passive status check when not installed must not emit warning error text')
     assert.equal(tools.size, 0, 'tools must be unregistered when auto-start fails')
     assert.equal(sections.size, 0, 'routing guidance must be unregistered when auto-start fails')
     const stateSym = Symbol.for('dsh-mneko.runtime-state')

@@ -314,7 +314,7 @@ export function createMnekoRpcHandler(
         if (clean === 'connect') {
           const ep = await runtime.ensureOnline({ theme })
           if (ep.online) controller?.activate()
-          else controller?.deactivate('本地 Mneko 服务自动启动失败，已按关闭处理。')
+          else controller?.deactivate()
         } else if (controller) {
           await controller.awaitBoot()
         }
@@ -331,7 +331,6 @@ export function createMnekoRpcHandler(
             ...status,
             effectiveEnabled,
             startupFailed,
-            ...(startupFailed && controller?.state.error ? { error: controller.state.error } : {}),
             canInstallRuntime: Boolean(status.canInstallRuntime && !runtime.worker),
             preferences: prefs,
           },
@@ -485,6 +484,7 @@ export function apply(rawCtx: unknown, rawConfig: Partial<MnekoPluginConfig> = {
       runtimeState.effectiveEnabled = false
       runtimeState.startupFailed = true
       if (reason) runtimeState.error = reason
+      else delete runtimeState.error
       disposeCapabilities()
     },
   }
@@ -551,14 +551,12 @@ export function apply(rawCtx: unknown, rawConfig: Partial<MnekoPluginConfig> = {
             void llmBridge.syncToMneko(runtime, { enableHostSource: true })
           }
         } else {
-          controller.deactivate('本地 Mneko 服务自动启动失败，已按关闭处理。')
+          controller.deactivate()
         }
       })
-      .catch(err => {
+      .catch(() => {
         if (pluginDisposed) return
-        controller.deactivate(
-          err instanceof Error && err.message ? err.message : '本地 Mneko 服务自动启动失败，已按关闭处理。',
-        )
+        controller.deactivate()
       })
   }
 

@@ -3,7 +3,7 @@ import { MnekoSettings, MnekoSettingsIcon } from './settings.tsx'
 import { MnekoMark } from './mark.tsx'
 import { MnekoEmbedFrame, type MnekoEmbedFrameHandle, type MnekoEmbedFrameProps } from './embed-frame.tsx'
 export { MnekoEmbedFrame, type MnekoEmbedFrameHandle, type MnekoEmbedFrameProps }
-import { MNEKO_PLUGIN_ID, MNEKO_RPC_CHANNEL, type MnekoClientStatus, type MnekoPreferenceKey, type MnekoRpcResult } from './protocol.ts'
+import { MNEKO_PLUGIN_ID, MNEKO_RPC_CHANNEL, type MnekoClientStatus, type MnekoDesktopUpdateInfo, type MnekoPreferenceKey, type MnekoRpcResult } from './protocol.ts'
 import clientCss from './client.css'
 
 export const inject = ['slots', 'connection']
@@ -146,6 +146,9 @@ interface MnekoUiSnapshot {
   status: MnekoClientStatus | null
   starting: boolean
   installing: boolean
+  checkingUpdate: boolean
+  updateChecked: boolean
+  updateInfo?: MnekoDesktopUpdateInfo
   statusError?: string
 }
 
@@ -298,6 +301,8 @@ export class MnekoUiController {
     status: null,
     starting: false,
     installing: false,
+    checkingUpdate: false,
+    updateChecked: false,
   }
   private readonly listeners = new Set<() => void>()
   private refreshInFlight: Promise<void> | null = null
@@ -505,9 +510,14 @@ export class MnekoUiController {
         if (res.ok && res.value && typeof res.value === 'object') {
           const status = res.value as MnekoClientStatus
           const disabled = status.preferences?.enabled === false
-          this.update({ status, statusError: status.error,
+          this.update({
+            status,
+            ...(status.online ? { statusError: undefined } : {}),
             ...(disabled ? { open: false, hasOpened: false, fullscreen: false, selection: undefined } : {}),
           })
+          if (!status.online && status.appInstalled === false && !this.state.updateInfo && !this.state.checkingUpdate) {
+            void this.checkUpdate(true)
+          }
         } else if (!res.ok) {
           this.update({ statusError: res.error?.message || '无法连接 DSH Mneko 宿主通道' })
         }
@@ -553,24 +563,66 @@ export class MnekoUiController {
     }
   }
 
+  checkUpdate = async (silent = false): Promise<void> => {
+    if (this.disposed || this.state.checkingUpdate || this.state.installing) return
+    this.update({ checkingUpdate: true, ...(!silent ? { statusError: undefined } : {}) })
+    try {
+      const res = await this.rpc.call(MNEKO_RPC_CHANNEL, 'check-app-update', {})
+      if (this.disposed) return
+      if (res.ok && res.value && typeof res.value === 'object') {
+        this.update({
+          checkingUpdate: false,
+          updateChecked: !silent ? true : this.state.updateChecked,
+          updateInfo: res.value as MnekoDesktopUpdateInfo,
+        })
+      } else {
+        this.update({
+          checkingUpdate: false,
+          ...(!silent ? { statusError: !res.ok ? (res.error?.message || '检查更新失败') : '检查更新失败' } : {}),
+        })
+      }
+    } catch (err) {
+      if (!this.disposed) {
+        this.update({
+          checkingUpdate: false,
+          ...(!silent ? { statusError: err instanceof Error ? err.message : String(err) } : {}),
+        })
+      }
+    }
+  }
+
   installLocal = async (): Promise<void> => {
     if (this.disposed || this.state.installing || this.state.starting || this.state.status?.installingRuntime) return
     this.update({ installing: true, statusError: undefined })
     try {
       const theme = isDarkThemeActive() ? 'dark' : 'light'
-      const res = await this.rpc.call(MNEKO_RPC_CHANNEL, 'install-runtime', { confirmed: true, theme })
+      const res = await this.rpc.call(MNEKO_RPC_CHANNEL, 'install-app', { confirmed: true, theme })
       if (this.disposed) return
       if (res.ok && res.value && typeof res.value === 'object') {
         const status = res.value as MnekoClientStatus
+        const ver = status.appVersion || status.version
         this.update({
           status,
           installing: false,
-          statusError: status.online ? undefined : (status.error || '未能安装并启动本机 Mneko 服务。'),
+          ...(status.online ? {
+            statusError: undefined,
+            updateChecked: true,
+            ...(this.state.updateInfo ? {
+              updateInfo: {
+                ...this.state.updateInfo,
+                appInstalled: true,
+                ...(ver ? { currentVersion: ver } : {}),
+                updateAvailable: false,
+              },
+            } : {}),
+          } : {
+            statusError: status.error || '未能安装并启动 Mneko 桌面端。',
+          }),
         })
       } else {
         this.update({
           installing: false,
-          statusError: !res.ok ? (res.error?.message || '安装本机 Mneko 服务失败') : '安装本机 Mneko 服务失败',
+          statusError: !res.ok ? (res.error?.message || '安装 Mneko 桌面端失败') : '安装 Mneko 桌面端失败',
         })
       }
     } catch (err) {
@@ -604,35 +656,37 @@ export class MnekoUiController {
 
 function renderInstallActions(
   status: MnekoClientStatus | null,
+  updateInfo: MnekoDesktopUpdateInfo | undefined,
   installing: boolean,
   starting: boolean,
   onInstall: () => void,
 ): React.ReactNode {
   if (!status || status.online || status.canAutoStart || !status.canInstallRuntime) return null
   const busy = installing || starting || status.installingRuntime
-  return (
-    <>
-      <button
-        type="button"
-        className="dsh-mneko-btn-primary"
-        disabled={busy}
-        onClick={onInstall}
-        data-testid="dsh-mneko-install-btn"
+  if (updateInfo && !updateInfo.canAutoInstall) {
+    const href = updateInfo.releaseUrl || status.releaseUrl
+    return href ? (
+      <a
+        className="dsh-mneko-btn-primary dsh-mneko-link-btn"
+        href={href}
+        target="_blank"
+        rel="noopener noreferrer"
+        data-testid="dsh-mneko-release-link"
       >
-        {busy ? '正在安装并启动本机服务…' : '一键安装并启动本机服务'}
-      </button>
-      {status.releaseUrl ? (
-        <a
-          className="dsh-mneko-btn-ghost dsh-mneko-link-btn"
-          href={status.releaseUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          data-testid="dsh-mneko-release-link"
-        >
-          下载独立桌面端
-        </a>
-      ) : null}
-    </>
+        前往下载桌面端
+      </a>
+    ) : null
+  }
+  return (
+    <button
+      type="button"
+      className="dsh-mneko-btn-primary"
+      disabled={busy}
+      onClick={onInstall}
+      data-testid="dsh-mneko-install-btn"
+    >
+      {busy ? '正在安装并启动…' : '安装并启动'}
+    </button>
   )
 }
 
@@ -807,7 +861,7 @@ function MnekoRightSidebarTab({
 
   const embedUrl = snap.status?.online ? (snap.status.embedUrl ?? null) : null
   const installing = Boolean(snap.installing || snap.status?.installingRuntime)
-  const installActions = renderInstallActions(snap.status, installing, snap.starting, controller.installLocal)
+  const installActions = renderInstallActions(snap.status, snap.updateInfo, installing, snap.starting, controller.installLocal)
 
   return (
     <div ref={containerRef} className="dsh-mneko-rightbar-body" data-testid="dsh-mneko-rightbar-tab">
@@ -917,7 +971,7 @@ function MnekoOverlaySurface({
 
   const embedUrl = snap.status?.online ? (snap.status.embedUrl ?? null) : null
   const installing = Boolean(snap.installing || snap.status?.installingRuntime)
-  const installActions = renderInstallActions(snap.status, installing, snap.starting, controller.installLocal)
+  const installActions = renderInstallActions(snap.status, snap.updateInfo, installing, snap.starting, controller.installLocal)
 
   return (
     <>
