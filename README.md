@@ -4,7 +4,7 @@ Local **Mneko** companion & memory bridge plugin for **DeepSeek Harness (DSH)**.
 
 ## Architecture (Zero Source Exposure)
 
-`dsh-mneko` does **not** bundle or expose any Mneko backend or frontend source code. It acts strictly as a thin, zero-dependency local Cordis bridge to your locally installed Mneko desktop app or verified `mnekod` runtime:
+`dsh-mneko` does **not** bundle or expose any Mneko backend or frontend source code. It acts strictly as a thin local Cordis bridge to your locally installed Mneko desktop app or npm-managed `@mnemon-dev/mneko` + `@mnemon-dev/mnemon-horizon` + `@mnemon-dev/mnemon-index` runtime binaries:
 
 1. **Local Runtime Discovery & Verified One-Click Setup (`~/.mneko/runtime.json`)**:
    - Discovers your running local `mnekod` sidecar via `~/.mneko/runtime.json`, verifies `GET /api/v1/health`, and optionally auto-starts the local `Mneko.app` or `~/.mneko/bin/mnekod` binary if offline (`autoStart: true`).
@@ -56,7 +56,7 @@ npm test
 ## Install into a Local DSH Profile
 
 ```bash
-dsh plugin --profile web add dsh-mneko@alpha
+dsh plugin --profile web add dsh-mneko
 ```
 
 Then open Mneko from DSH's Right Sidebar (**开始 → Mneko**), the compact session header icon, the sidebar footer action, or press `⌥M`.

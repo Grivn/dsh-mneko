@@ -18,6 +18,7 @@ import {
   MnekoRuntimeManager,
   apply,
   buildMnekoEmbedUrl,
+  compareMnekoVersions,
   createMnekoRpcHandler,
   discoverLocalMneko,
   extractMnekoRuntimeTarGz,
@@ -25,6 +26,7 @@ import {
   resolveMnekoConfig,
   resolveMnekoReleaseBaseUrl,
   resolveMnekoReleaseTarget,
+  resolveNpmMnekoSuite,
 } from '../lib/index.js'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -808,17 +810,21 @@ function buildTarGz(entries) {
   return zlib.gzipSync(Buffer.concat(chunks))
 }
 
-test('prerelease metadata, release target matrix, and HTTPS/loopback URL policy', async () => {
+test('release metadata, release target matrix, and HTTPS/loopback URL policy', async () => {
   const pkg = JSON.parse(await fs.readFile(path.join(ROOT, 'package.json'), 'utf8'))
   assert.equal(pkg.name, 'dsh-mneko')
-  assert.equal(pkg.version, '0.1.0-alpha.4')
+  assert.equal(pkg.version, '1.0.0')
   assert.equal(pkg.license, 'MIT')
-  assert.deepEqual(pkg.publishConfig, { access: 'public', tag: 'alpha' })
+  assert.deepEqual(pkg.publishConfig, { access: 'public', tag: 'latest' })
   assert.deepEqual(pkg.repository, { type: 'git', url: 'git+https://github.com/Grivn/dsh-mneko.git' })
   assert.equal(pkg.homepage, 'https://github.com/Grivn/dsh-mneko#readme')
   assert.deepEqual(pkg.bugs, { url: 'https://github.com/Grivn/dsh-mneko/issues' })
   assert.deepEqual(pkg.files, ['lib', 'cordis.patch.yml', 'README.md', 'LICENSE'])
-  assert.equal(pkg.dependencies, undefined)
+  assert.deepEqual(pkg.dependencies, {
+    '@mnemon-dev/mneko': '^1.0.0',
+    '@mnemon-dev/mnemon-horizon': '^1.1.0',
+    '@mnemon-dev/mnemon-index': '^1.1.0',
+  })
   assert.deepEqual(pkg.peerDependencies, {
     '@deepseek-ai/cordis': '^4.0.1 || >=4.2.0-alpha.1 <5.0.0-0',
     react: '^18.2.0 || ^19.0.0',
@@ -831,21 +837,21 @@ test('prerelease metadata, release target matrix, and HTTPS/loopback URL policy'
   assert.equal(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-sidebar-right'), true)
   assert.equal(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-locale'), true)
 
-  assert.equal(DEFAULT_MNEKO_RUNTIME_VERSION, 'v0.1.0-alpha.2')
-  assert.equal(DEFAULT_MNEKO_RELEASE_BASE_URL, 'https://github.com/mnemon-dev/mneko-release/releases/download/v0.1.0-alpha.2')
+  assert.equal(DEFAULT_MNEKO_RUNTIME_VERSION, 'v1.0.0')
+  assert.equal(DEFAULT_MNEKO_RELEASE_BASE_URL, 'https://github.com/mnemon-dev/mneko-release/releases/download/v1.0.0')
   assert.equal(MNEKO_DESKTOP_RELEASE_URL, 'https://github.com/mnemon-dev/mneko-release/releases')
 
   assert.deepEqual(resolveMnekoReleaseTarget('darwin', 'arm64'), {
     os: 'darwin',
     arch: 'arm64',
-    version: 'v0.1.0-alpha.2',
-    archiveName: 'mneko-runtime-v0.1.0-alpha.2-darwin-arm64.tar.gz',
+    version: 'v1.0.0',
+    archiveName: 'mneko-runtime-v1.0.0-darwin-arm64.tar.gz',
   })
-  assert.equal(resolveMnekoReleaseTarget('darwin', 'x64')?.archiveName, 'mneko-runtime-v0.1.0-alpha.2-darwin-amd64.tar.gz')
-  assert.equal(resolveMnekoReleaseTarget('linux', 'arm64')?.archiveName, 'mneko-runtime-v0.1.0-alpha.2-linux-arm64.tar.gz')
-  assert.equal(resolveMnekoReleaseTarget('linux', 'x64')?.archiveName, 'mneko-runtime-v0.1.0-alpha.2-linux-amd64.tar.gz')
-  assert.equal(resolveMnekoReleaseTarget('win32', 'x64')?.archiveName, 'mneko-runtime-v0.1.0-alpha.2-windows-amd64.tar.gz')
-  assert.equal(resolveMnekoReleaseTarget('win32', 'arm64')?.archiveName, 'mneko-runtime-v0.1.0-alpha.2-windows-arm64.tar.gz')
+  assert.equal(resolveMnekoReleaseTarget('darwin', 'x64')?.archiveName, 'mneko-runtime-v1.0.0-darwin-amd64.tar.gz')
+  assert.equal(resolveMnekoReleaseTarget('linux', 'arm64')?.archiveName, 'mneko-runtime-v1.0.0-linux-arm64.tar.gz')
+  assert.equal(resolveMnekoReleaseTarget('linux', 'x64')?.archiveName, 'mneko-runtime-v1.0.0-linux-amd64.tar.gz')
+  assert.equal(resolveMnekoReleaseTarget('win32', 'x64')?.archiveName, 'mneko-runtime-v1.0.0-windows-amd64.tar.gz')
+  assert.equal(resolveMnekoReleaseTarget('win32', 'arm64')?.archiveName, 'mneko-runtime-v1.0.0-windows-arm64.tar.gz')
   assert.equal(resolveMnekoReleaseTarget('freebsd', 'x64'), null)
   assert.equal(resolveMnekoReleaseTarget('linux', 'ia32'), null)
 
@@ -1429,4 +1435,138 @@ test('client bundle integrates DSH Native Right Sidebar, omits conversation.view
 
   // Ensure showConversationTab toggle was removed from Settings UI bundle
   assert.equal(clientCode.includes('dsh-mneko-pref-showConversationTab'), false)
+})
+
+test('npm runtime suite resolves platform binaries, injects MNEMON_INDEX_BIN/MNEMON_HORIZON_BIN, and hot-restarts outdated headless mnekod', { skip: process.platform === 'win32' }, async () => {
+  assert.equal(compareMnekoVersions('1.0.0', '0.3.0'), 1)
+  assert.equal(compareMnekoVersions('1.0.0', '1.0.0-alpha.2'), 1)
+  assert.equal(compareMnekoVersions('1.0.0', '1.0.0'), 0)
+  assert.equal(compareMnekoVersions('0.3.0', '1.0.0'), -1)
+
+  const tmpDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-mneko-npm-upgrade-')))
+  const runtimeFile = path.join(tmpDir, 'runtime.json')
+  const envRecordPath = path.join(tmpDir, 'spawned-env.json')
+  const anchorPkgPath = path.join(tmpDir, 'anchor', 'package.json')
+  await fs.mkdir(path.dirname(anchorPkgPath), { recursive: true })
+  await fs.writeFile(anchorPkgPath, JSON.stringify({ name: 'test-anchor', version: '1.0.0' }))
+
+  const targetId = `${process.platform}-${process.arch}`
+  async function stageMockNpmPkg(baseName, version, exeName, scriptContent) {
+    const cliDir = path.join(tmpDir, 'anchor', 'node_modules', '@mnemon-dev', baseName)
+    const platDir = path.join(cliDir, 'node_modules', '@mnemon-dev', `${baseName}-${targetId}`)
+    await fs.mkdir(path.join(platDir, 'bin'), { recursive: true })
+    await fs.writeFile(path.join(cliDir, 'package.json'), JSON.stringify({ name: `@mnemon-dev/${baseName}`, version }))
+    await fs.writeFile(
+      path.join(cliDir, 'targets.json'),
+      JSON.stringify([
+        {
+          id: targetId,
+          platform: process.platform,
+          arch: process.arch,
+          alias: `@mnemon-dev/${baseName}-${targetId}`,
+          binary: `bin/${exeName}`,
+        },
+      ]),
+    )
+    await fs.writeFile(path.join(platDir, 'package.json'), JSON.stringify({ name: `@mnemon-dev/${baseName}`, version: `${version}-${targetId}` }))
+    const binPath = path.join(platDir, 'bin', exeName)
+    await fs.writeFile(binPath, scriptContent, { mode: 0o755 })
+    return binPath
+  }
+
+  const makeDaemonScript = reportedVersion => `#!${process.execPath}
+const fs = require('node:fs');
+const http = require('node:http');
+const args = process.argv.slice(2);
+const rtIdx = args.indexOf('-runtime-file');
+const rtPath = rtIdx >= 0 ? args[rtIdx + 1] : '';
+fs.writeFileSync(${JSON.stringify(envRecordPath)}, JSON.stringify({
+  version: ${JSON.stringify(reportedVersion)},
+  indexBin: process.env.MNEMON_INDEX_BIN || '',
+  horizonBin: process.env.MNEMON_HORIZON_BIN || '',
+}));
+const srv = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ ok: true, service: 'mnekod', version: ${JSON.stringify(reportedVersion)} }));
+});
+srv.listen(0, '127.0.0.1', () => {
+  const url = 'http://127.0.0.1:' + srv.address().port;
+  if (rtPath) {
+    fs.writeFileSync(rtPath, JSON.stringify({
+      version: ${JSON.stringify(reportedVersion)},
+      embedProtocol: ${JSON.stringify(MNEKO_EMBED_PROTOCOL)},
+      pid: process.pid,
+      url,
+      appUrl: url + '/app/',
+      token: 'tok-' + ${JSON.stringify(reportedVersion)},
+      userId: 'npm-user',
+    }));
+  }
+});
+process.on('SIGTERM', () => {
+  try { if (rtPath) fs.unlinkSync(rtPath); } catch {}
+  srv.close(() => process.exit(0));
+});
+setTimeout(() => process.exit(0), 15000).unref();
+`
+
+  const indexBin = await stageMockNpmPkg('mnemon-index', '1.1.0', 'mnemon-index', `#!${process.execPath}\nprocess.exit(0)\n`)
+  const horizonBin = await stageMockNpmPkg('mnemon-horizon', '1.1.0', 'mnemon-horizon', `#!${process.execPath}\nprocess.exit(0)\n`)
+  const mnekoOldBin = await stageMockNpmPkg('mneko', '0.3.0', 'mnekod', makeDaemonScript('0.3.0'))
+
+  const anchorUrl = new URL(`file://${anchorPkgPath}`).href
+  const suite0 = resolveNpmMnekoSuite({ fromUrl: anchorUrl })
+  assert.equal(suite0.mneko?.version, '0.3.0')
+  assert.equal(suite0.mneko?.binaryPath, mnekoOldBin)
+  assert.equal(suite0.index?.version, '1.1.0')
+  assert.equal(suite0.index?.binaryPath, indexBin)
+  assert.equal(suite0.horizon?.version, '1.1.0')
+  assert.equal(suite0.horizon?.binaryPath, horizonBin)
+
+  const mgr = new MnekoRuntimeManager(
+    resolveMnekoConfig({ runtimeFile, autoStart: true }),
+    { npmFromUrl: anchorUrl },
+  )
+  try {
+    const epOld = await mgr.ensureOnline()
+    assert.equal(epOld.online, true)
+    assert.equal(epOld.version, '0.3.0')
+    const recordedOld = JSON.parse(await fs.readFile(envRecordPath, 'utf8'))
+    assert.deepEqual(recordedOld, {
+      version: '0.3.0',
+      indexBin,
+      horizonBin,
+    })
+    const oldInfo = JSON.parse(await fs.readFile(runtimeFile, 'utf8'))
+    assert.ok(oldInfo.pid > 1)
+
+    // Simulate npm upgrade of @mnemon-dev/mneko to 1.0.0 and @mnemon-dev/mnemon-index to 1.2.0
+    const indexUpgradedBin = await stageMockNpmPkg('mnemon-index', '1.2.0', 'mnemon-index', `#!${process.execPath}\nprocess.exit(0)\n`)
+    await stageMockNpmPkg('mneko', '1.0.0', 'mnekod', makeDaemonScript('1.0.0'))
+
+    const epNew = await mgr.ensureOnline()
+    assert.equal(epNew.online, true)
+    assert.equal(epNew.version, '1.0.0')
+    const newInfo = JSON.parse(await fs.readFile(runtimeFile, 'utf8'))
+    assert.notEqual(newInfo.pid, oldInfo.pid)
+    const recordedNew = JSON.parse(await fs.readFile(envRecordPath, 'utf8'))
+    assert.deepEqual(recordedNew, {
+      version: '1.0.0',
+      indexBin: indexUpgradedBin,
+      horizonBin,
+    })
+
+    // Second ensureOnline on already-current 1.0.0 daemon keeps the same PID untouched
+    const epSame = await mgr.ensureOnline()
+    assert.equal(epSame.online, true)
+    const sameInfo = JSON.parse(await fs.readFile(runtimeFile, 'utf8'))
+    assert.equal(sameInfo.pid, newInfo.pid)
+  } finally {
+    mgr.dispose()
+    const info = JSON.parse(await fs.readFile(runtimeFile, 'utf8').catch(() => '{}'))
+    if (info.pid > 1) {
+      try { process.kill(info.pid, 'SIGTERM') } catch {}
+    }
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
 })

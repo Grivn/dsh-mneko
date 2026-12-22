@@ -1,6 +1,6 @@
 {
   "name": "dsh-mneko",
-  "version": "0.1.0-alpha.4",
+  "version": "1.0.0",
   "description": "Follow topics and tasks across conversations with the local Mneko panel and tools in DeepSeek Harness.",
   "license": "MIT",
   "repository": {
@@ -13,7 +13,7 @@
   },
   "publishConfig": {
     "access": "public",
-    "tag": "alpha"
+    "tag": "latest"
   },
   "keywords": [
     "deepseek-harness",
@@ -60,6 +60,11 @@
     "typecheck": "tsc --noEmit",
     "build": "node scripts/build.mjs",
     "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@mnemon-dev/mneko": "^1.0.0",
+    "@mnemon-dev/mnemon-horizon": "^1.1.0",
+    "@mnemon-dev/mnemon-index": "^1.1.0"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1 || >=4.2.0-alpha.1 <5.0.0-0",

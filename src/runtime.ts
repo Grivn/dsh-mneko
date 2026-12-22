@@ -1,8 +1,10 @@
-import { spawn, type ChildProcess } from 'node:child_process'
-import { constants as fsConstants } from 'node:fs'
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { constants as fsConstants, existsSync, readFileSync } from 'node:fs'
 import fs from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import path from 'node:path'
 import {
   installMnekoRuntime,
@@ -108,17 +110,130 @@ export function standalonePaths(
 // The offline installer only includes this fallback on devices without a
 // standalone installation. Always prefer a desktop app installed later.
 const bundledPath = fileURLToPath(new URL('./runtime/bin/mnekod' + (process.platform === 'win32' ? '.exe' : ''), import.meta.url))
+const execFileAsync = promisify(execFile)
+
+export interface ResolvedNpmBinary {
+  packageName: string
+  version: string
+  binaryPath: string
+}
+
+export interface ResolvedNpmMnekoSuite {
+  mneko: ResolvedNpmBinary | null
+  index: ResolvedNpmBinary | null
+  horizon: ResolvedNpmBinary | null
+}
+
+function parseSemverParts(raw: string | undefined): {
+  major: number
+  minor: number
+  patch: number
+  prerelease: string[]
+} | null {
+  if (!raw) return null
+  const match = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(raw.trim())
+  if (!match) return null
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] ? match[4].split('.') : [],
+  }
+}
+
+export function compareMnekoVersions(a: string, b: string): number | null {
+  const left = parseSemverParts(a)
+  const right = parseSemverParts(b)
+  if (!left || !right) return null
+  if (left.major !== right.major) return left.major > right.major ? 1 : -1
+  if (left.minor !== right.minor) return left.minor > right.minor ? 1 : -1
+  if (left.patch !== right.patch) return left.patch > right.patch ? 1 : -1
+  if (left.prerelease.length === 0 && right.prerelease.length === 0) return 0
+  if (left.prerelease.length === 0) return 1
+  if (right.prerelease.length === 0) return -1
+  const len = Math.max(left.prerelease.length, right.prerelease.length)
+  for (let i = 0; i < len; i++) {
+    const lp = left.prerelease[i]
+    const rp = right.prerelease[i]
+    if (lp === undefined) return -1
+    if (rp === undefined) return 1
+    if (lp === rp) continue
+    const lNum = /^\d+$/.test(lp)
+    const rNum = /^\d+$/.test(rp)
+    if (lNum && rNum) return Number(lp) > Number(rp) ? 1 : -1
+    if (lNum) return -1
+    if (rNum) return 1
+    return lp > rp ? 1 : -1
+  }
+  return 0
+}
+
+export function resolveNpmPackageBinary(
+  packageName: string,
+  opts: {
+    fromUrl?: string | URL
+    platform?: NodeJS.Platform
+    arch?: string
+  } = {},
+): ResolvedNpmBinary | null {
+  try {
+    const rootReq = createRequire(opts.fromUrl ?? import.meta.url)
+    const cliPkgPath = rootReq.resolve(`${packageName}/package.json`)
+    const cliDir = path.dirname(cliPkgPath)
+    const cliPkg = JSON.parse(readFileSync(cliPkgPath, 'utf8')) as { version?: unknown }
+    const version = typeof cliPkg.version === 'string' ? cliPkg.version.trim() : ''
+    const targetsRaw = JSON.parse(readFileSync(path.join(cliDir, 'targets.json'), 'utf8')) as Array<{
+      platform?: unknown
+      arch?: unknown
+      alias?: unknown
+      binary?: unknown
+    }>
+    const platform = opts.platform ?? process.platform
+    const arch = opts.arch ?? process.arch
+    const target = Array.isArray(targetsRaw)
+      ? targetsRaw.find(item => item?.platform === platform && item?.arch === arch)
+      : undefined
+    if (!target || typeof target.alias !== 'string' || typeof target.binary !== 'string') return null
+    const cliReq = createRequire(cliPkgPath)
+    const platformPkgPath = cliReq.resolve(`${target.alias}/package.json`)
+    const binaryPath = path.join(path.dirname(platformPkgPath), target.binary)
+    if (!existsSync(binaryPath)) return null
+    return { packageName, version, binaryPath }
+  } catch {
+    return null
+  }
+}
+
+export function resolveNpmMnekoSuite(opts: {
+  fromUrl?: string | URL
+  platform?: NodeJS.Platform
+  arch?: string
+} = {}): ResolvedNpmMnekoSuite {
+  return {
+    mneko: resolveNpmPackageBinary('@mnemon-dev/mneko', opts),
+    index: resolveNpmPackageBinary('@mnemon-dev/mnemon-index', opts),
+    horizon: resolveNpmPackageBinary('@mnemon-dev/mnemon-horizon', opts),
+  }
+}
 
 export async function findLocalMnekoBinary(
   explicitPath?: string,
   standaloneOnly = false,
   runtimeFile?: string,
+  npmFromUrl?: string | URL,
 ): Promise<string | null> {
   const isolated = isIsolatedMnekoRuntimeFile(runtimeFile || process.env.MNEKO_RUNTIME_FILE)
+  const standalone = standalonePaths(process.platform, os.homedir(), process.env, runtimeFile)
+  const npmBin = !standaloneOnly && (!isolated || npmFromUrl !== undefined)
+    ? resolveNpmPackageBinary('@mnemon-dev/mneko', npmFromUrl !== undefined ? { fromUrl: npmFromUrl } : {})?.binaryPath
+    : undefined
+  const orderedStandalone = !isolated && npmBin && standalone.length > 0
+    ? [...standalone.slice(0, -1), npmBin, ...standalone.slice(-1)]
+    : [...standalone, ...(npmBin ? [npmBin] : [])]
   const candidates = [
     explicitPath?.trim(),
     process.env.MNEKO_BIN?.trim(),
-    ...standalonePaths(process.platform, os.homedir(), process.env, runtimeFile),
+    ...orderedStandalone,
     ...(standaloneOnly || isolated ? [] : [bundledPath]),
   ]
   for (const candidate of candidates) {
@@ -315,7 +430,19 @@ export class MnekoRuntimeManager {
   private disposed = false
   private retryAfter = 0
 
-  constructor(private readonly config: MnekoPluginConfig) {}
+  constructor(
+    private readonly config: MnekoPluginConfig,
+    private readonly runtimeOpts: { npmFromUrl?: string | URL } = {},
+  ) {}
+
+  private resolveNpmSuite(isolated: boolean): ResolvedNpmMnekoSuite {
+    if (isolated && this.runtimeOpts.npmFromUrl === undefined) {
+      return { mneko: null, index: null, horizon: null }
+    }
+    return resolveNpmMnekoSuite(
+      this.runtimeOpts.npmFromUrl !== undefined ? { fromUrl: this.runtimeOpts.npmFromUrl } : {},
+    )
+  }
 
   runtimeFile(): string {
     return this.config.runtimeFile || defaultMnekoRuntimeFile()
@@ -351,7 +478,7 @@ export class MnekoRuntimeManager {
     }
     const [ep, bin] = await Promise.all([
       this.discover(theme),
-      findLocalMnekoBinary(this.config.binaryPath, false, this.runtimeFile()),
+      findLocalMnekoBinary(this.config.binaryPath, false, this.runtimeFile(), this.runtimeOpts.npmFromUrl),
     ])
     const canAutoStart = bin !== null
     return {
@@ -383,7 +510,7 @@ export class MnekoRuntimeManager {
       const existing = await this.discover(opts.theme)
       if (existing.online) return existing
 
-      const existingBin = await findLocalMnekoBinary(this.config.binaryPath, false, this.runtimeFile())
+      const existingBin = await findLocalMnekoBinary(this.config.binaryPath, false, this.runtimeFile(), this.runtimeOpts.npmFromUrl)
       if (!existingBin) {
         await installMnekoRuntime({ runtimeFile: this.runtimeFile() })
       }
@@ -396,9 +523,74 @@ export class MnekoRuntimeManager {
     return this.installing
   }
 
+  private async isDesktopAppProcess(pid: number): Promise<boolean> {
+    if (process.platform === 'win32') return false
+    try {
+      const { stdout } = await execFileAsync('ps', ['-p', String(pid), '-o', 'args='], { timeout: 1000 })
+      return stdout.includes('.app/Contents/MacOS/')
+    } catch {
+      return false
+    }
+  }
+
+  private async tryRetireOutdatedHeadlessDaemon(
+    existing: MnekoDiscoveredEndpoint,
+    opts: { theme?: 'light' | 'dark'; forceStart?: boolean },
+  ): Promise<boolean> {
+    if (this.worker || this.disposed) return false
+    if (!opts.forceStart && !this.config.autoStart) return false
+    if (this.config.binaryPath || process.env.MNEKO_BIN?.trim()) return false
+    const runtimeFile = this.runtimeFile()
+    const isolated = isIsolatedMnekoRuntimeFile(runtimeFile)
+    if (isolated && this.runtimeOpts.npmFromUrl === undefined) return false
+
+    const suite = this.resolveNpmSuite(isolated)
+    if (!suite.mneko?.version || !existing.version) return false
+    const cmp = compareMnekoVersions(suite.mneko.version, existing.version)
+    if (cmp === null || cmp <= 0) return false
+
+    const preferredBin = await findLocalMnekoBinary(this.config.binaryPath, false, runtimeFile, this.runtimeOpts.npmFromUrl)
+    if (!preferredBin || path.resolve(preferredBin) !== path.resolve(suite.mneko.binaryPath)) {
+      return false
+    }
+
+    let pid = 0
+    try {
+      const info = JSON.parse(await fs.readFile(runtimeFile, 'utf8')) as MnekoRuntimeDiscovery
+      if (typeof info.pid === 'number' && Number.isSafeInteger(info.pid)) pid = info.pid
+    } catch {
+      return false
+    }
+    if (pid <= 1 || pid === process.pid) return false
+    if (await this.isDesktopAppProcess(pid)) return false
+
+    try {
+      process.kill(pid, 'SIGTERM')
+    } catch {
+      return false
+    }
+
+    const stopDeadline = Date.now() + 4000
+    while (Date.now() < stopDeadline && !this.disposed) {
+      const stillRunning = await hasRunningMneko(runtimeFile)
+      if (!stillRunning) {
+        await fs.rm(runtimeFile, { force: true }).catch(() => {})
+        return true
+      }
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+    return !(await hasRunningMneko(runtimeFile))
+  }
+
   async ensureOnline(opts: { theme?: 'light' | 'dark'; forceStart?: boolean } = {}): Promise<MnekoDiscoveredEndpoint> {
     const existing = await this.discover(opts.theme)
-    if (existing.online || this.worker || await hasRunningMneko(this.runtimeFile())) return existing
+    if (existing.online) {
+      if (this.starting) return this.starting
+      const retired = await this.tryRetireOutdatedHeadlessDaemon(existing, opts)
+      if (!retired) return existing
+    } else if (this.worker || await hasRunningMneko(this.runtimeFile())) {
+      return existing
+    }
     if (this.disposed) return existing
     if (!opts.forceStart && !this.config.autoStart) return existing
 
@@ -428,7 +620,7 @@ export class MnekoRuntimeManager {
 
   private async spawnAndAwait(theme?: 'light' | 'dark'): Promise<MnekoDiscoveredEndpoint> {
     const runtimeFile = this.runtimeFile()
-    const bin = await findLocalMnekoBinary(this.config.binaryPath, false, runtimeFile)
+    const bin = await findLocalMnekoBinary(this.config.binaryPath, false, runtimeFile, this.runtimeOpts.npmFromUrl)
     const offline = { online: false, runtimeFile, managed: false }
     if (!bin || this.disposed) return offline
 
@@ -438,6 +630,13 @@ export class MnekoRuntimeManager {
     const bundled = !isolated && process.platform === 'darwin' && !this.config.binaryPath && !process.env.MNEKO_BIN &&
       !this.config.uiDir && !process.env.MNEKO_UI_DIR && !process.env.MNEKO_STATE_FILE &&
       bin.endsWith('/Mneko.app/Contents/MacOS/mnekod')
+    const npmSuite = bundled ? { mneko: null, index: null, horizon: null } : this.resolveNpmSuite(isolated)
+    const npmIndexBin = !bundled && !process.env.MNEMON_INDEX_BIN?.trim() && npmSuite.index?.binaryPath && await isExecutableFile(npmSuite.index.binaryPath)
+      ? path.resolve(npmSuite.index.binaryPath)
+      : undefined
+    const npmHorizonBin = !bundled && !process.env.MNEMON_HORIZON_BIN?.trim() && npmSuite.horizon?.binaryPath && await isExecutableFile(npmSuite.horizon.binaryPath)
+      ? path.resolve(npmSuite.horizon.binaryPath)
+      : undefined
     const dir = path.resolve(path.dirname(runtimeFile))
     const lock = runtimeFile + '.starting'
     await fs.mkdir(dir, { recursive: true, mode: 0o700 })
@@ -479,6 +678,8 @@ export class MnekoRuntimeManager {
       const childEnv: NodeJS.ProcessEnv = {
         ...process.env,
         MNEKO_EXIT_ON_STDIN_EOF: owned ? '1' : '0',
+        ...(npmIndexBin ? { MNEMON_INDEX_BIN: npmIndexBin } : {}),
+        ...(npmHorizonBin ? { MNEMON_HORIZON_BIN: npmHorizonBin } : {}),
         ...(isolated && !process.env.MNEKO_STATE_FILE
           ? { MNEKO_STATE_FILE: path.join(dir, 'state', 'state.db') }
           : {}),

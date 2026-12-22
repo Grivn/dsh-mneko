@@ -53,12 +53,19 @@ export type {
 export {
   buildMnekoEmbedUrl,
   callMnekoApi,
+  compareMnekoVersions,
   defaultMnekoRuntimeFile,
   discoverLocalMneko,
   findLocalMnekoBinary,
+  resolveNpmMnekoSuite,
+  resolveNpmPackageBinary,
   standalonePaths,
   hasRunningMneko,
   MnekoRuntimeManager,
+} from './runtime.ts'
+export type {
+  ResolvedNpmBinary,
+  ResolvedNpmMnekoSuite,
 } from './runtime.ts'
 export { DshMnekoLlmBridge } from './llm-bridge.ts'
 

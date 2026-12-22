@@ -42,7 +42,7 @@ await build({
   format: ['esm'],
   clean: true,
   deps: {
-    neverBundle: [/^node:/, /^@deepseek-ai\//],
+    neverBundle: [/^node:/, /^@deepseek-ai\//, /^@mnemon-dev\//],
   },
 })
 
