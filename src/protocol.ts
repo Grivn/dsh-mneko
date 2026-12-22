@@ -92,11 +92,31 @@ export interface MnekoDiscoveredEndpoint {
 export type MnekoPreferenceKey = 'enabled' | 'autoStart' | 'injectMemory' | 'showConversationTab'
 export type MnekoPreferences = Pick<MnekoPluginConfig, MnekoPreferenceKey> & { writable: boolean }
 
+export interface MnekoDesktopUpdateInfo {
+  appInstalled: boolean
+  appPath?: string
+  currentVersion?: string
+  latestVersion: string
+  latestTag: string
+  updateAvailable: boolean
+  canAutoInstall: boolean
+  assetName?: string
+  downloadUrl?: string
+  releaseUrl: string
+  platform: string
+  arch: string
+}
+
 export interface MnekoClientStatus {
   preferences?: MnekoPreferences
   online: boolean
   effectiveEnabled?: boolean
   startupFailed?: boolean
+  appInstalled?: boolean
+  appVersion?: string
+  appPath?: string
+  platform?: string
+  arch?: string
   version?: string
   embedUrl?: string
   userId?: string

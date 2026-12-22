@@ -813,18 +813,14 @@ function buildTarGz(entries) {
 test('release metadata, release target matrix, and HTTPS/loopback URL policy', async () => {
   const pkg = JSON.parse(await fs.readFile(path.join(ROOT, 'package.json'), 'utf8'))
   assert.equal(pkg.name, 'dsh-mneko')
-  assert.equal(pkg.version, '1.0.1')
+  assert.equal(pkg.version, '1.1.0')
   assert.equal(pkg.license, 'MIT')
   assert.deepEqual(pkg.publishConfig, { access: 'public', tag: 'latest' })
   assert.deepEqual(pkg.repository, { type: 'git', url: 'git+https://github.com/Grivn/dsh-mneko.git' })
   assert.equal(pkg.homepage, 'https://github.com/Grivn/dsh-mneko#readme')
   assert.deepEqual(pkg.bugs, { url: 'https://github.com/Grivn/dsh-mneko/issues' })
   assert.deepEqual(pkg.files, ['lib', 'cordis.patch.yml', 'README.md', 'LICENSE'])
-  assert.deepEqual(pkg.dependencies, {
-    '@mnemon-dev/mneko': '^1.0.0',
-    '@mnemon-dev/mnemon-horizon': '^1.1.0',
-    '@mnemon-dev/mnemon-index': '^1.1.0',
-  })
+  assert.equal(pkg.dependencies, undefined)
   assert.deepEqual(pkg.peerDependencies, {
     '@deepseek-ai/cordis': '^4.0.1 || >=4.2.0-alpha.1 <5.0.0-0',
     react: '^18.2.0 || ^19.0.0',
@@ -1633,6 +1629,142 @@ test('apply auto-starts by default and fails closed (unregisters tools/guidance 
 
     for (const stop of disposers) stop()
   } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('cross-platform desktop app detection, update check, and Linux AppImage one-click installer/updater', async () => {
+  const {
+    selectDesktopInstallerAsset,
+    detectInstalledDesktopApp,
+    checkDesktopAppRelease,
+    installOrUpdateDesktopApp,
+  } = await import('../lib/index.js')
+
+  const sampleAssets = [
+    { name: 'checksums.txt', browser_download_url: 'https://example.com/checksums.txt' },
+    { name: 'Mneko-v1.1.0-darwin-arm64.dmg', browser_download_url: 'https://example.com/Mneko-v1.1.0-darwin-arm64.dmg' },
+    { name: 'Mneko-v1.1.0-darwin-amd64.dmg', browser_download_url: 'https://example.com/Mneko-v1.1.0-darwin-amd64.dmg' },
+    { name: 'Mneko-v1.1.0-windows-amd64-setup.exe', browser_download_url: 'https://example.com/Mneko-v1.1.0-windows-amd64-setup.exe' },
+    { name: 'Mneko-v1.1.0-windows-arm64.msi', browser_download_url: 'https://example.com/Mneko-v1.1.0-windows-arm64.msi' },
+    { name: 'Mneko-v1.1.0-linux-amd64.AppImage', browser_download_url: 'https://example.com/Mneko-v1.1.0-linux-amd64.AppImage' },
+    { name: 'Mneko-v1.1.0-linux-arm64.AppImage', browser_download_url: 'https://example.com/Mneko-v1.1.0-linux-arm64.AppImage' },
+    { name: 'mneko-runtime-v1.1.0-darwin-arm64.tar.gz', browser_download_url: 'https://example.com/runtime.tar.gz' },
+  ]
+
+  assert.equal(selectDesktopInstallerAsset(sampleAssets, 'darwin', 'arm64')?.name, 'Mneko-v1.1.0-darwin-arm64.dmg')
+  assert.equal(selectDesktopInstallerAsset(sampleAssets, 'darwin', 'x64')?.name, 'Mneko-v1.1.0-darwin-amd64.dmg')
+  assert.equal(selectDesktopInstallerAsset(sampleAssets, 'win32', 'x64')?.name, 'Mneko-v1.1.0-windows-amd64-setup.exe')
+  assert.equal(selectDesktopInstallerAsset(sampleAssets, 'win32', 'arm64')?.name, 'Mneko-v1.1.0-windows-arm64.msi')
+  assert.equal(selectDesktopInstallerAsset(sampleAssets, 'linux', 'x64')?.name, 'Mneko-v1.1.0-linux-amd64.AppImage')
+  assert.equal(selectDesktopInstallerAsset(sampleAssets, 'linux', 'arm64')?.name, 'Mneko-v1.1.0-linux-arm64.AppImage')
+  // Never selects headless mneko-runtime-*.tar.gz when no desktop installer exists for that OS/arch
+  assert.equal(
+    selectDesktopInstallerAsset([{ name: 'mneko-runtime-v1.1.0-linux-amd64.tar.gz', browser_download_url: 'https://example.com/rt.tar.gz' }], 'linux', 'x64'),
+    null,
+  )
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-mneko-desktop-suite-'))
+  const fakeAppImagePayload = Buffer.from('#!/bin/sh\necho mneko-desktop-1.2.0\n')
+  const crypto = await import('node:crypto')
+  const sha = crypto.createHash('sha256').update(fakeAppImagePayload).digest('hex')
+
+  const http = await import('node:http')
+  const srv = http.createServer((req, res) => {
+    const base = `http://127.0.0.1:${srv.address().port}`
+    if (req.url === '/releases/latest') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        tag_name: 'v1.2.0',
+        html_url: 'https://github.com/mnemon-dev/mneko-release/releases/tag/v1.2.0',
+        assets: [
+          { name: 'checksums.txt', browser_download_url: `${base}/checksums.txt` },
+          { name: 'Mneko-v1.2.0-linux-amd64.AppImage', browser_download_url: `${base}/Mneko-v1.2.0-linux-amd64.AppImage` },
+          { name: 'Mneko-v1.2.0-darwin-arm64.dmg', browser_download_url: `${base}/Mneko-v1.2.0-darwin-arm64.dmg` },
+        ],
+      }))
+      return
+    }
+    if (req.url === '/checksums.txt') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' })
+      res.end(`${sha}  Mneko-v1.2.0-linux-amd64.AppImage\n`)
+      return
+    }
+    if (req.url === '/Mneko-v1.2.0-linux-amd64.AppImage') {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' })
+      res.end(fakeAppImagePayload)
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve))
+  const apiUrl = `http://127.0.0.1:${srv.address().port}/releases/latest`
+
+  try {
+    // 1. Mock macOS Mneko.app v1.0.0 and verify update check finds v1.2.0
+    const mockMacApp = path.join(tmpDir, 'Applications', 'Mneko.app')
+    await fs.mkdir(path.join(mockMacApp, 'Contents', 'MacOS'), { recursive: true })
+    await fs.writeFile(
+      path.join(mockMacApp, 'Contents', 'Info.plist'),
+      '<?xml version="1.0"?><plist><dict><key>CFBundleShortVersionString</key><string>1.0.0</string></dict></plist>',
+    )
+    await fs.writeFile(path.join(mockMacApp, 'Contents', 'MacOS', 'mneko-desktop'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+
+    const macDetected = await detectInstalledDesktopApp({
+      platform: 'darwin',
+      arch: 'arm64',
+      home: tmpDir,
+      env: { MNEKO_DESKTOP_APP_PATH: mockMacApp },
+    })
+    assert.equal(macDetected.installed, true)
+    assert.equal(macDetected.version, '1.0.0')
+
+    const macCheck = await checkDesktopAppRelease({
+      platform: 'darwin',
+      arch: 'arm64',
+      home: tmpDir,
+      env: { MNEKO_DESKTOP_APP_PATH: mockMacApp, MNEKO_RELEASE_API_URL: apiUrl },
+    })
+    assert.equal(macCheck.appInstalled, true)
+    assert.equal(macCheck.currentVersion, '1.0.0')
+    assert.equal(macCheck.latestVersion, '1.2.0')
+    assert.equal(macCheck.updateAvailable, true)
+    assert.equal(macCheck.canAutoInstall, true)
+    assert.equal(macCheck.assetName, 'Mneko-v1.2.0-darwin-arm64.dmg')
+
+    // 2. Unsupported OS/arch without published desktop installer reports canAutoInstall: false
+    const winCheck = await checkDesktopAppRelease({
+      platform: 'win32',
+      arch: 'x64',
+      home: tmpDir,
+      env: { LOCALAPPDATA: path.join(tmpDir, 'AppData'), MNEKO_RELEASE_API_URL: apiUrl },
+    })
+    assert.equal(winCheck.appInstalled, false)
+    assert.equal(winCheck.canAutoInstall, false)
+
+    // 3. Linux AppImage end-to-end SHA-256 verified install + desktop entry + up-to-date check
+    const linuxHome = path.join(tmpDir, 'linux-home')
+    const installedLinux = await installOrUpdateDesktopApp({
+      platform: 'linux',
+      arch: 'x64',
+      home: linuxHome,
+      env: { MNEKO_RELEASE_API_URL: apiUrl },
+    })
+    assert.equal(installedLinux.version, '1.2.0')
+    assert.equal(installedLinux.app.installed, true)
+
+    const linuxUpToDate = await checkDesktopAppRelease({
+      platform: 'linux',
+      arch: 'x64',
+      home: linuxHome,
+      env: { MNEKO_RELEASE_API_URL: apiUrl },
+    })
+    assert.equal(linuxUpToDate.appInstalled, true)
+    assert.equal(linuxUpToDate.currentVersion, '1.2.0')
+    assert.equal(linuxUpToDate.updateAvailable, false)
+  } finally {
+    await new Promise(resolve => srv.close(resolve))
     await fs.rm(tmpDir, { recursive: true, force: true })
   }
 })

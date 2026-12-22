@@ -11,6 +11,13 @@ import {
   isMnekoRuntimeInstallSupported,
 } from './installer.ts'
 import {
+  checkDesktopAppRelease,
+  detectInstalledDesktopApp,
+  installOrUpdateDesktopApp,
+  launchInstalledDesktopApp,
+  type CheckedDesktopRelease,
+} from './desktop-app.ts'
+import {
   DEFAULT_MNEKO_RUNTIME_VERSION,
   MNEKO_DESKTOP_RELEASE_URL,
   type MnekoClientStatus,
@@ -96,14 +103,24 @@ export function standalonePaths(
   } else if (platform === 'win32') {
     const local = env.LOCALAPPDATA || paths.join(home, 'AppData', 'Local')
     for (const dir of [local, paths.join(local, 'Programs'), env.ProgramFiles, env['ProgramFiles(x86)']]) {
-      if (dir && paths.isAbsolute(dir)) installed.push(paths.join(dir, 'Mneko', daemon))
+      if (dir && paths.isAbsolute(dir)) {
+        installed.push(
+          paths.join(dir, 'Mneko', 'Mneko.exe'),
+          paths.join(dir, 'Mneko', 'mneko-desktop.exe'),
+          paths.join(dir, 'Mneko', daemon),
+        )
+      }
     }
   } else if (platform === 'linux') {
-    for (const dir of [paths.join(home, '.local/bin'), '/usr/bin', '/usr/local/bin', '/opt/mneko', '/opt/Mneko']) {
-      installed.push(paths.join(dir, daemon))
-    }
+    installed.push(
+      paths.join(home, '.local/share/Mneko/Mneko.AppImage'),
+      paths.join(home, '.local/bin/Mneko.AppImage'),
+      '/opt/Mneko/Mneko.AppImage',
+      '/opt/Mneko/mneko-desktop',
+      '/usr/local/bin/mneko-desktop',
+      '/usr/bin/mneko-desktop',
+    )
   }
-  installed.push(paths.join(home, '.mneko', 'bin', daemon))
   return installed
 }
 
@@ -218,26 +235,27 @@ export function resolveNpmMnekoSuite(opts: {
 
 export async function findLocalMnekoBinary(
   explicitPath?: string,
-  standaloneOnly = false,
+  _standaloneOnly = false,
   runtimeFile?: string,
   npmFromUrl?: string | URL,
 ): Promise<string | null> {
   const isolated = isIsolatedMnekoRuntimeFile(runtimeFile || process.env.MNEKO_RUNTIME_FILE)
   const standalone = standalonePaths(process.platform, os.homedir(), process.env, runtimeFile)
-  const npmBin = !standaloneOnly && (!isolated || npmFromUrl !== undefined)
-    ? resolveNpmPackageBinary('@mnemon-dev/mneko', npmFromUrl !== undefined ? { fromUrl: npmFromUrl } : {})?.binaryPath
+  const npmBin = npmFromUrl !== undefined
+    ? resolveNpmPackageBinary('@mnemon-dev/mneko', { fromUrl: npmFromUrl })?.binaryPath
     : undefined
-  const orderedStandalone = !isolated && npmBin && standalone.length > 0
-    ? [...standalone.slice(0, -1), npmBin, ...standalone.slice(-1)]
-    : [...standalone, ...(npmBin ? [npmBin] : [])]
   const candidates = [
     explicitPath?.trim(),
     process.env.MNEKO_BIN?.trim(),
-    ...orderedStandalone,
-    ...(standaloneOnly || isolated ? [] : [bundledPath]),
+    ...standalone,
+    ...(npmBin ? [npmBin] : []),
   ]
   for (const candidate of candidates) {
     if (candidate && await isExecutableFile(candidate)) return candidate
+  }
+  if (!isolated) {
+    const desktop = await detectInstalledDesktopApp()
+    if (desktop.installed && desktop.launchExecutable) return desktop.launchExecutable
   }
   return null
 }
@@ -436,12 +454,10 @@ export class MnekoRuntimeManager {
   ) {}
 
   private resolveNpmSuite(isolated: boolean): ResolvedNpmMnekoSuite {
-    if (isolated && this.runtimeOpts.npmFromUrl === undefined) {
+    if (this.runtimeOpts.npmFromUrl === undefined || isolated && this.runtimeOpts.npmFromUrl === undefined) {
       return { mneko: null, index: null, horizon: null }
     }
-    return resolveNpmMnekoSuite(
-      this.runtimeOpts.npmFromUrl !== undefined ? { fromUrl: this.runtimeOpts.npmFromUrl } : {},
-    )
+    return resolveNpmMnekoSuite({ fromUrl: this.runtimeOpts.npmFromUrl })
   }
 
   runtimeFile(): string {
@@ -476,25 +492,65 @@ export class MnekoRuntimeManager {
         showConversationTab: false,
       }
     }
-    const [ep, bin] = await Promise.all([
+    const isolated = isIsolatedMnekoRuntimeFile(this.runtimeFile())
+    const [ep, bin, desktop] = await Promise.all([
       this.discover(theme),
       findLocalMnekoBinary(this.config.binaryPath, false, this.runtimeFile(), this.runtimeOpts.npmFromUrl),
+      isolated ? Promise.resolve(null) : detectInstalledDesktopApp(),
     ])
-    const canAutoStart = bin !== null
+    const appInstalled = desktop ? desktop.installed : bin !== null
+    const canAutoStart = bin !== null || Boolean(desktop?.installed)
+    const appVersion = ep.version?.replace(/^v/i, '') || desktop?.version
     return {
       online: ep.online,
+      appInstalled,
+      ...(appVersion ? { appVersion } : {}),
+      ...(desktop?.appPath ? { appPath: desktop.appPath } : {}),
+      platform: process.platform,
+      arch: process.arch,
       ...(ep.version ? { version: ep.version } : {}),
       ...(ep.embedUrl ? { embedUrl: ep.embedUrl } : {}),
       ...(ep.userId ? { userId: ep.userId } : {}),
       runtimeFile: ep.runtimeFile,
       canAutoStart,
-      canInstallRuntime: !ep.online && !canAutoStart && isMnekoRuntimeInstallSupported(),
+      canInstallRuntime: !ep.online && !canAutoStart && (isolated ? isMnekoRuntimeInstallSupported() : true),
       installingRuntime: this.installing !== null,
       releaseUrl: MNEKO_DESKTOP_RELEASE_URL,
       runtimeVersion: DEFAULT_MNEKO_RUNTIME_VERSION,
       managed: false,
       showConversationTab: false,
     }
+  }
+
+  async checkAppUpdate(): Promise<CheckedDesktopRelease> {
+    if (this.worker) {
+      throw new Error('Task worker connection cannot check Mneko desktop updates')
+    }
+    const ep = await this.discover()
+    return await checkDesktopAppRelease({
+      ...(ep.online && ep.version ? { runningVersion: ep.version } : {}),
+      timeoutMs: Math.min(20_000, Math.max(this.config.timeoutMs, 8000)),
+    })
+  }
+
+  async installDesktopApp(opts: { theme?: 'light' | 'dark' } = {}): Promise<MnekoDiscoveredEndpoint> {
+    if (this.worker) {
+      throw new Error('Task worker connection cannot install Mneko desktop app')
+    }
+    if (this.disposed) {
+      return { online: false, runtimeFile: this.runtimeFile(), managed: false }
+    }
+    if (this.installing) return this.installing
+
+    this.installing = (async () => {
+      await installOrUpdateDesktopApp({ runtimeFile: this.runtimeFile() })
+      this.retryAfter = 0
+      return await this.ensureOnline({ theme: opts.theme, forceStart: true })
+    })().finally(() => {
+      this.installing = null
+    })
+
+    return this.installing
   }
 
   async installRuntime(opts: { theme?: 'light' | 'dark' } = {}): Promise<MnekoDiscoveredEndpoint> {
@@ -512,7 +568,11 @@ export class MnekoRuntimeManager {
 
       const existingBin = await findLocalMnekoBinary(this.config.binaryPath, false, this.runtimeFile(), this.runtimeOpts.npmFromUrl)
       if (!existingBin) {
-        await installMnekoRuntime({ runtimeFile: this.runtimeFile() })
+        if (isIsolatedMnekoRuntimeFile(this.runtimeFile())) {
+          await installMnekoRuntime({ runtimeFile: this.runtimeFile() })
+        } else {
+          await installOrUpdateDesktopApp({ runtimeFile: this.runtimeFile() })
+        }
       }
       this.retryAfter = 0
       return await this.ensureOnline({ theme: opts.theme, forceStart: true })
@@ -620,17 +680,27 @@ export class MnekoRuntimeManager {
 
   private async spawnAndAwait(theme?: 'light' | 'dark'): Promise<MnekoDiscoveredEndpoint> {
     const runtimeFile = this.runtimeFile()
-    const bin = await findLocalMnekoBinary(this.config.binaryPath, false, runtimeFile, this.runtimeOpts.npmFromUrl)
+    const isolated = isIsolatedMnekoRuntimeFile(runtimeFile)
+    const explicitOverride = Boolean(
+      this.config.binaryPath ||
+      process.env.MNEKO_BIN ||
+      this.config.uiDir ||
+      process.env.MNEKO_UI_DIR ||
+      process.env.MNEKO_STATE_FILE ||
+      this.runtimeOpts.npmFromUrl !== undefined,
+    )
+    const desktopApp = !isolated && !explicitOverride ? await detectInstalledDesktopApp() : null
+    const bin = desktopApp?.installed
+      ? (desktopApp.launchExecutable || desktopApp.daemonExecutable || null)
+      : await findLocalMnekoBinary(this.config.binaryPath, false, runtimeFile, this.runtimeOpts.npmFromUrl)
     const offline = { online: false, runtimeFile, managed: false }
     if (!bin || this.disposed) return offline
 
     // A packaged desktop already owns its daemon, tray notifications and wake handling.
-    // LaunchServices coalesces opens without activating a foreground window.
-    const isolated = isIsolatedMnekoRuntimeFile(runtimeFile)
-    const bundled = !isolated && process.platform === 'darwin' && !this.config.binaryPath && !process.env.MNEKO_BIN &&
-      !this.config.uiDir && !process.env.MNEKO_UI_DIR && !process.env.MNEKO_STATE_FILE &&
-      bin.endsWith('/Mneko.app/Contents/MacOS/mnekod')
-    const npmSuite = bundled ? { mneko: null, index: null, horizon: null } : this.resolveNpmSuite(isolated)
+    const launchViaDesktopApp = Boolean(desktopApp?.installed)
+    const bundled = !isolated && process.platform === 'darwin' && !explicitOverride &&
+      (bin.endsWith('/Mneko.app/Contents/MacOS/mnekod') || bin.endsWith('/Mneko.app/Contents/MacOS/mneko-desktop'))
+    const npmSuite = launchViaDesktopApp || bundled ? { mneko: null, index: null, horizon: null } : this.resolveNpmSuite(isolated)
     const npmIndexBin = !bundled && !process.env.MNEMON_INDEX_BIN?.trim() && npmSuite.index?.binaryPath && await isExecutableFile(npmSuite.index.binaryPath)
       ? path.resolve(npmSuite.index.binaryPath)
       : undefined
@@ -689,6 +759,16 @@ export class MnekoRuntimeManager {
               ...(process.platform === 'win32' ? { USERPROFILE: isolatedHomeDir } : {}),
             }
           : {}),
+      }
+
+      if (launchViaDesktopApp && desktopApp) {
+        await launchInstalledDesktopApp(desktopApp)
+        while (Date.now() < deadline && !this.disposed) {
+          const ep = await this.discover(theme)
+          if (ep.online) return ep
+          await new Promise(resolve => setTimeout(resolve, 150))
+        }
+        return offline
       }
 
       const proc = spawn(bundled ? '/usr/bin/open' : path.resolve(bin), args, {

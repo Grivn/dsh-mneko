@@ -32,11 +32,28 @@ export {
 } from './protocol.ts'
 export type {
   MnekoClientStatus,
+  MnekoDesktopUpdateInfo,
   MnekoDiscoveredEndpoint,
   MnekoPluginConfig,
   MnekoRpcResult,
   MnekoRuntimeDiscovery,
 } from './protocol.ts'
+export {
+  checkDesktopAppRelease,
+  compareMnekoSemver,
+  desktopAppCandidates,
+  detectInstalledDesktopApp,
+  installOrUpdateDesktopApp,
+  launchInstalledDesktopApp,
+  normalizeVersionNumber,
+  selectDesktopInstallerAsset,
+  stopRunningDesktopApp,
+} from './desktop-app.ts'
+export type {
+  CheckedDesktopRelease,
+  DetectedDesktopApp,
+  GitHubReleaseAsset,
+} from './desktop-app.ts'
 export {
   extractMnekoRuntimeTarGz,
   installMnekoRuntime,
@@ -189,6 +206,90 @@ export function createMnekoRpcHandler(
       }
       return { ok: false, error: { code: 'disabled', message: '已在 DSH 设置中关闭 Mneko。' } }
     }
+    if (clean === 'check-app-update') {
+      if (runtime.worker) {
+        return { ok: false, error: { code: 'unavailable', message: '工作进程不支持检查桌面端更新。' } }
+      }
+      try {
+        const info = await runtime.checkAppUpdate()
+        return {
+          ok: true,
+          value: {
+            appInstalled: info.appInstalled,
+            ...(info.appPath ? { appPath: info.appPath } : {}),
+            ...(info.currentVersion ? { currentVersion: info.currentVersion } : {}),
+            latestVersion: info.latestVersion,
+            latestTag: info.latestTag,
+            updateAvailable: info.updateAvailable,
+            canAutoInstall: info.canAutoInstall,
+            ...(info.assetName ? { assetName: info.assetName } : {}),
+            ...(info.downloadUrl ? { downloadUrl: info.downloadUrl } : {}),
+            releaseUrl: info.releaseUrl,
+            platform: info.platform,
+            arch: info.arch,
+          },
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          error: {
+            code: 'update-check-failed',
+            message: err instanceof Error ? err.message : String(err),
+          },
+        }
+      }
+    }
+    if (clean === 'install-app' || clean === 'install-runtime') {
+      const label = clean === 'install-app' ? '桌面端' : '运行时'
+      if (runtime.worker) {
+        return { ok: false, error: { code: 'unavailable', message: `工作进程不支持安装本机 Mneko ${label}。` } }
+      }
+      if (!payload || typeof payload !== 'object' || (payload as { confirmed?: unknown }).confirmed !== true) {
+        return {
+          ok: false,
+          error: { code: 'confirmation-required', message: `请先确认下载并安装本机 Mneko ${label}。` },
+        }
+      }
+      try {
+        const ep = clean === 'install-app'
+          ? await runtime.installDesktopApp({ theme })
+          : await runtime.installRuntime({ theme })
+        const status = await runtime.status(theme)
+        const online = ep.online || status.online
+        const failMsg = clean === 'install-app'
+          ? '已安装本机 Mneko 桌面端，但应用未能就绪，请尝试手动打开 Mneko。'
+          : '已安装本机 Mneko 运行时，但守护进程未能就绪，请检查 ~/.mneko 配置或重试启动。'
+        if (online) {
+          controller?.activate()
+          if (llmBridge) await llmBridge.syncToMneko(runtime, { force: true, enableHostSource: true })
+        } else {
+          controller?.deactivate(failMsg)
+        }
+        return {
+          ok: true,
+          value: {
+            ...status,
+            preferences: prefs,
+            online,
+            effectiveEnabled: online,
+            startupFailed: !online,
+            canInstallRuntime: online ? false : status.canInstallRuntime,
+            ...(status.embedUrl ? { embedUrl: status.embedUrl } : ep.embedUrl ? { embedUrl: ep.embedUrl } : {}),
+            ...(!online ? { error: failMsg } : {}),
+          },
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        controller?.deactivate(msg)
+        return {
+          ok: false,
+          error: {
+            code: 'install-failed',
+            message: msg,
+          },
+        }
+      }
+    }
     if (clean === 'topics') {
       try {
         if (controller) await controller.awaitBoot()
@@ -207,53 +308,6 @@ export function createMnekoRpcHandler(
       return consent && !ok
         ? { ok: false, error: { code: 'setup-unavailable', message: '未能确认配置结果，请在 Mneko 模型设置里核对。' } }
         : { ok: true, value: ok }
-    }
-    if (clean === 'install-runtime') {
-      if (runtime.worker) {
-        return { ok: false, error: { code: 'unavailable', message: '工作进程不支持安装本机 Mneko 运行时。' } }
-      }
-      if (!payload || typeof payload !== 'object' || (payload as { confirmed?: unknown }).confirmed !== true) {
-        return {
-          ok: false,
-          error: { code: 'confirmation-required', message: '请先确认下载并安装本机 Mneko 运行时。' },
-        }
-      }
-      try {
-        const ep = await runtime.installRuntime({ theme })
-        const status = await runtime.status(theme)
-        const online = ep.online || status.online
-        if (online) {
-          controller?.activate()
-          if (llmBridge) await llmBridge.syncToMneko(runtime, { force: true, enableHostSource: true })
-        } else {
-          controller?.deactivate('已安装本机 Mneko 运行时，但守护进程未能就绪，请检查 ~/.mneko 配置或重试启动。')
-        }
-        return {
-          ok: true,
-          value: {
-            ...status,
-            preferences: prefs,
-            online,
-            effectiveEnabled: online,
-            startupFailed: !online,
-            canInstallRuntime: online ? false : status.canInstallRuntime,
-            ...(status.embedUrl ? { embedUrl: status.embedUrl } : ep.embedUrl ? { embedUrl: ep.embedUrl } : {}),
-            ...(!online
-              ? { error: '已安装本机 Mneko 运行时，但守护进程未能就绪，请检查 ~/.mneko 配置或重试启动。' }
-              : {}),
-          },
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        controller?.deactivate(msg)
-        return {
-          ok: false,
-          error: {
-            code: 'install-failed',
-            message: msg,
-          },
-        }
-      }
     }
     try {
       if (clean === 'status' || clean === 'discover' || clean === 'connect') {
