@@ -95,6 +95,8 @@ export type MnekoPreferences = Pick<MnekoPluginConfig, MnekoPreferenceKey> & { w
 export interface MnekoClientStatus {
   preferences?: MnekoPreferences
   online: boolean
+  effectiveEnabled?: boolean
+  startupFailed?: boolean
   version?: string
   embedUrl?: string
   userId?: string

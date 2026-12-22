@@ -813,7 +813,7 @@ function buildTarGz(entries) {
 test('release metadata, release target matrix, and HTTPS/loopback URL policy', async () => {
   const pkg = JSON.parse(await fs.readFile(path.join(ROOT, 'package.json'), 'utf8'))
   assert.equal(pkg.name, 'dsh-mneko')
-  assert.equal(pkg.version, '1.0.0')
+  assert.equal(pkg.version, '1.0.1')
   assert.equal(pkg.license, 'MIT')
   assert.deepEqual(pkg.publishConfig, { access: 'public', tag: 'latest' })
   assert.deepEqual(pkg.repository, { type: 'git', url: 'git+https://github.com/Grivn/dsh-mneko.git' })
@@ -1567,6 +1567,72 @@ setTimeout(() => process.exit(0), 15000).unref();
     if (info.pid > 1) {
       try { process.kill(info.pid, 'SIGTERM') } catch {}
     }
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('apply auto-starts by default and fails closed (unregisters tools/guidance and marks runtime state disabled) when startup fails', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-mneko-fail-closed-'))
+  const missingRuntimeFile = path.join(tmpDir, 'isolated', 'runtime.json')
+  try {
+    const tools = new Map()
+    const sections = new Map()
+    const entry = { options: { id: 'mneko', name: 'dsh-mneko' } }
+    let rpcHandler
+    const disposers = []
+    const ctx = {
+      fiber: { entry },
+      on() { return () => {} },
+      effect(fn) {
+        const stop = fn()
+        if (typeof stop === 'function') disposers.push(stop)
+        return () => {}
+      },
+      get(name) {
+        if (name === 'tools') return this.tools
+        if (name === 'systemPrompt') return this.systemPrompt
+        if (name === 'connection') return this.connection
+        return undefined
+      },
+      tools: {
+        register(def) {
+          tools.set(def.name, def)
+          return () => { tools.delete(def.name) }
+        },
+      },
+      systemPrompt: {
+        section(def) {
+          sections.set(def.name, def)
+          return () => { sections.delete(def.name) }
+        },
+      },
+      connection: {
+        rpc: {
+          handle(_channel, handler) {
+            rpcHandler = handler
+            return () => {}
+          },
+        },
+      },
+    }
+
+    apply(ctx, { runtimeFile: missingRuntimeFile, autoStart: true })
+    assert.ok(rpcHandler, 'RPC handler should be mounted')
+
+    // Calling status awaits boot auto-start; since isolated runtimeFile has no binary, startup fails closed.
+    const statusRes = await rpcHandler('status', {})
+    assert.equal(statusRes.ok, true)
+    assert.equal(statusRes.value.online, false)
+    assert.equal(statusRes.value.effectiveEnabled, false)
+    assert.equal(statusRes.value.startupFailed, true)
+    assert.equal(tools.size, 0, 'tools must be unregistered when auto-start fails')
+    assert.equal(sections.size, 0, 'routing guidance must be unregistered when auto-start fails')
+    const stateSym = Symbol.for('dsh-mneko.runtime-state')
+    assert.equal(entry[stateSym]?.effectiveEnabled, false)
+    assert.equal(entry[stateSym]?.startupFailed, true)
+
+    for (const stop of disposers) stop()
+  } finally {
     await fs.rm(tmpDir, { recursive: true, force: true })
   }
 })

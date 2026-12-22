@@ -71,6 +71,20 @@ export { DshMnekoLlmBridge } from './llm-bridge.ts'
 
 export const name = MNEKO_PLUGIN_ID
 export const inject: string[] = []
+export const MNEKO_RUNTIME_STATE_SYMBOL = Symbol.for('dsh-mneko.runtime-state')
+
+export interface MnekoLoaderRuntimeState {
+  effectiveEnabled: boolean
+  startupFailed: boolean
+  error?: string
+}
+
+interface MnekoLifecycleController {
+  readonly state: MnekoLoaderRuntimeState
+  awaitBoot(): Promise<void>
+  activate(): void
+  deactivate(reason?: string): void
+}
 
 interface ConnectionRpcHandle {
   handle(
@@ -138,6 +152,7 @@ export function createMnekoRpcHandler(
   getCredentials: () => HostCredentials | undefined = () => undefined,
   preferences?: ReturnType<typeof profilePreferences>,
   llmBridge?: DshMnekoLlmBridge,
+  controller?: MnekoLifecycleController,
 ) {
   return async (endpoint: string, payload: unknown): Promise<MnekoRpcResult<unknown>> => {
     const clean = endpoint.replace(/^\/+/, '')
@@ -158,6 +173,8 @@ export function createMnekoRpcHandler(
           ok: true,
           value: {
             online: false,
+            effectiveEnabled: false,
+            startupFailed: false,
             canAutoStart: false,
             canInstallRuntime: false,
             installingRuntime: false,
@@ -174,6 +191,7 @@ export function createMnekoRpcHandler(
     }
     if (clean === 'topics') {
       try {
+        if (controller) await controller.awaitBoot()
         return { ok: true, value: await topicIndex(runtime, payload) }
       } catch {
         return { ok: false, error: { code: 'topics-unavailable', message: '无法读取本机主题。' } }
@@ -204,8 +222,11 @@ export function createMnekoRpcHandler(
         const ep = await runtime.installRuntime({ theme })
         const status = await runtime.status(theme)
         const online = ep.online || status.online
-        if (online && llmBridge) {
-          await llmBridge.syncToMneko(runtime, { force: true, enableHostSource: true })
+        if (online) {
+          controller?.activate()
+          if (llmBridge) await llmBridge.syncToMneko(runtime, { force: true, enableHostSource: true })
+        } else {
+          controller?.deactivate('已安装本机 Mneko 运行时，但守护进程未能就绪，请检查 ~/.mneko 配置或重试启动。')
         }
         return {
           ok: true,
@@ -213,6 +234,8 @@ export function createMnekoRpcHandler(
             ...status,
             preferences: prefs,
             online,
+            effectiveEnabled: online,
+            startupFailed: !online,
             canInstallRuntime: online ? false : status.canInstallRuntime,
             ...(status.embedUrl ? { embedUrl: status.embedUrl } : ep.embedUrl ? { embedUrl: ep.embedUrl } : {}),
             ...(!online
@@ -221,26 +244,40 @@ export function createMnekoRpcHandler(
           },
         }
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        controller?.deactivate(msg)
         return {
           ok: false,
           error: {
             code: 'install-failed',
-            message: err instanceof Error ? err.message : String(err),
+            message: msg,
           },
         }
       }
     }
     try {
       if (clean === 'status' || clean === 'discover' || clean === 'connect') {
-        if (clean === 'connect') await runtime.ensureOnline({ theme })
-        const status = await runtime.status(theme)
-        if (status.online && llmBridge) {
-          void llmBridge.syncToMneko(runtime, { enableHostSource: clean === 'connect' })
+        if (clean === 'connect') {
+          const ep = await runtime.ensureOnline({ theme })
+          if (ep.online) controller?.activate()
+          else controller?.deactivate('本地 Mneko 服务自动启动失败，已按关闭处理。')
+        } else if (controller) {
+          await controller.awaitBoot()
         }
+        const status = await runtime.status(theme)
+        if (status.online) {
+          controller?.activate()
+          if (llmBridge) void llmBridge.syncToMneko(runtime, { enableHostSource: clean === 'connect' })
+        }
+        const effectiveEnabled = status.online ? true : (controller ? controller.state.effectiveEnabled : false)
+        const startupFailed = status.online ? false : Boolean(controller?.state.startupFailed)
         return {
           ok: true,
           value: {
             ...status,
+            effectiveEnabled,
+            startupFailed,
+            ...(startupFailed && controller?.state.error ? { error: controller.state.error } : {}),
             canInstallRuntime: Boolean(status.canInstallRuntime && !runtime.worker),
             preferences: prefs,
           },
@@ -250,8 +287,14 @@ export function createMnekoRpcHandler(
         const ep = await runtime.ensureOnline({ theme, forceStart: true })
         const status = await runtime.status(theme)
         const online = ep.online || status.online
-        if (online && llmBridge) {
-          await llmBridge.syncToMneko(runtime, { force: true, enableHostSource: true })
+        const failureMessage = status.canAutoStart
+          ? '本地 Mneko 守护进程未能就绪，请检查 ~/.mneko 配置或直接打开 Mneko 桌面端。'
+          : '未找到本地 Mneko 二进制，请先安装并运行 Mneko。'
+        if (online) {
+          controller?.activate()
+          if (llmBridge) await llmBridge.syncToMneko(runtime, { force: true, enableHostSource: true })
+        } else {
+          controller?.deactivate(failureMessage)
         }
         return {
           ok: true,
@@ -259,11 +302,11 @@ export function createMnekoRpcHandler(
             ...status,
             preferences: prefs,
             online,
+            effectiveEnabled: online,
+            startupFailed: !online,
             canInstallRuntime: online ? false : Boolean(status.canInstallRuntime && !runtime.worker),
             ...(status.embedUrl ? { embedUrl: status.embedUrl } : ep.embedUrl ? { embedUrl: ep.embedUrl } : {}),
-            ...(!online
-              ? { error: status.canAutoStart ? '本地 Mneko 守护进程未能就绪，请检查 ~/.mneko 配置或直接打开 Mneko 桌面端。' : '未找到本地 Mneko 二进制，请先安装并运行 Mneko。' }
-              : {}),
+            ...(!online ? { error: failureMessage } : {}),
           },
         }
       }
@@ -284,10 +327,12 @@ export function createMnekoRpcHandler(
 }
 
 export function apply(rawCtx: unknown, rawConfig: Partial<MnekoPluginConfig> = {}): void {
-  const ctx = rawCtx as CordisHostContext
+  const ctx = rawCtx as CordisHostContext & {
+    fiber?: Record<PropertyKey, unknown> & { entry?: Record<PropertyKey, unknown> }
+  }
   const config = resolveMnekoConfig(rawConfig)
   const runtime = new MnekoRuntimeManager(config)
-  const preferences = profilePreferences(ctx, config)
+  const preferences = profilePreferences(ctx as never, config)
   const llmBridge = runtime.worker
     ? undefined
     : new DshMnekoLlmBridge({
@@ -296,7 +341,104 @@ export function apply(rawCtx: unknown, rawConfig: Partial<MnekoPluginConfig> = {
         getAgents: () => getOptionalService<DshAgentsServiceLike>(ctx, 'agents'),
       })
 
+  const runtimeState: MnekoLoaderRuntimeState = {
+    effectiveEnabled: Boolean(config.enabled && runtime.worker?.online !== false),
+    startupFailed: false,
+  }
+  if (ctx.fiber && typeof ctx.fiber === 'object') {
+    ctx.fiber[MNEKO_RUNTIME_STATE_SYMBOL] = runtimeState
+    if (ctx.fiber.entry && typeof ctx.fiber.entry === 'object') {
+      ctx.fiber.entry[MNEKO_RUNTIME_STATE_SYMBOL] = runtimeState
+    }
+  }
+
+  let pluginDisposed = false
+  let capabilitiesMounted = false
+  const capabilityDisposers: Array<() => void> = []
+
+  const disposeCapabilities = () => {
+    capabilitiesMounted = false
+    while (capabilityDisposers.length > 0) {
+      const stop = capabilityDisposers.pop()
+      try { stop?.() } catch {}
+    }
+  }
+
+  const mountCapabilities = () => {
+    if (pluginDisposed || capabilitiesMounted || !config.enabled) return
+    capabilitiesMounted = true
+    runtimeState.effectiveEnabled = true
+    runtimeState.startupFailed = false
+    delete runtimeState.error
+
+    if (config.injectMemory && !runtime.worker?.binding?.suppliedWake && runtime.worker?.online !== false) {
+      const mountLifecycle = (targetCtx: CordisHostContext) => {
+        if (!capabilitiesMounted || pluginDisposed) return
+        const disposeLifecycle = attachMnekoAgentLifecycle(targetCtx, runtime, config)
+        capabilityDisposers.push(disposeLifecycle)
+      }
+      if (typeof ctx.inject === 'function') {
+        const stopInject = ctx.inject(['agents'], subCtx => {
+          mountLifecycle(subCtx)
+        })
+        if (typeof stopInject === 'function') capabilityDisposers.push(stopInject as () => void)
+      } else {
+        mountLifecycle(ctx)
+      }
+    }
+
+    if (config.registerTools) {
+      const mountTools = (targetCtx: CordisHostContext) => {
+        if (!capabilitiesMounted || pluginDisposed) return
+        const disposeTools = registerMnekoTools(targetCtx, runtime, config)
+        capabilityDisposers.push(disposeTools)
+      }
+      if (typeof ctx.inject === 'function') {
+        const stopInject = ctx.inject(['tools'], subCtx => {
+          mountTools(subCtx)
+        })
+        if (typeof stopInject === 'function') capabilityDisposers.push(stopInject as () => void)
+      } else {
+        mountTools(ctx)
+      }
+    }
+
+    if (config.routingGuidance) {
+      const mountGuidance = (targetCtx: CordisHostContext) => {
+        if (!capabilitiesMounted || pluginDisposed) return
+        const disposeGuidance = registerMnekoRoutingGuidance(targetCtx, config)
+        capabilityDisposers.push(disposeGuidance)
+      }
+      if (typeof ctx.inject === 'function') {
+        const stopInject = ctx.inject(['systemPrompt'], subCtx => {
+          mountGuidance(subCtx)
+        })
+        if (typeof stopInject === 'function') capabilityDisposers.push(stopInject as () => void)
+      } else {
+        mountGuidance(ctx)
+      }
+    }
+  }
+
+  let bootPromise: Promise<void> = Promise.resolve()
+  const controller: MnekoLifecycleController = {
+    state: runtimeState,
+    awaitBoot: () => bootPromise,
+    activate: () => {
+      mountCapabilities()
+    },
+    deactivate: (reason?: string) => {
+      runtimeState.effectiveEnabled = false
+      runtimeState.startupFailed = true
+      if (reason) runtimeState.error = reason
+      disposeCapabilities()
+    },
+  }
+
   const cleanup = () => {
+    pluginDisposed = true
+    runtimeState.effectiveEnabled = false
+    disposeCapabilities()
     llmBridge?.dispose()
     runtime.dispose()
   }
@@ -316,7 +458,13 @@ export function apply(rawCtx: unknown, rawConfig: Partial<MnekoPluginConfig> = {
     if (!conn?.rpc || typeof conn.rpc.handle !== 'function') return
     const disposeRpc = conn.rpc.handle(
       MNEKO_RPC_CHANNEL,
-      createMnekoRpcHandler(runtime, () => getOptionalService<HostCredentials>(targetCtx, 'credentials'), preferences, llmBridge),
+      createMnekoRpcHandler(
+        runtime,
+        () => getOptionalService<HostCredentials>(targetCtx, 'credentials'),
+        preferences,
+        llmBridge,
+        controller,
+      ),
       { authority: 'loopback' },
     )
     if (typeof targetCtx.effect === 'function') {
@@ -337,9 +485,32 @@ export function apply(rawCtx: unknown, rawConfig: Partial<MnekoPluginConfig> = {
   // Retain only the settings RPC when disabled. No agent hooks, tools or guidance.
   if (!config.enabled) return
 
+  mountCapabilities()
+
+  if (!runtime.worker && config.autoStart) {
+    bootPromise = runtime.ensureOnline()
+      .then(ep => {
+        if (pluginDisposed) return
+        if (ep.online) {
+          controller.activate()
+          if (llmBridge && preferences.read().enabled !== false) {
+            void llmBridge.syncToMneko(runtime, { enableHostSource: true })
+          }
+        } else {
+          controller.deactivate('本地 Mneko 服务自动启动失败，已按关闭处理。')
+        }
+      })
+      .catch(err => {
+        if (pluginDisposed) return
+        controller.deactivate(
+          err instanceof Error && err.message ? err.message : '本地 Mneko 服务自动启动失败，已按关闭处理。',
+        )
+      })
+  }
+
   if (llmBridge) {
     const syncBridgeIfEnabled = (force = false) => {
-      if (preferences.read().enabled === false) return
+      if (preferences.read().enabled === false || !runtimeState.effectiveEnabled) return
       llmBridge.invalidateSyncCache()
       void llmBridge.syncToMneko(runtime, { force, enableHostSource: true })
     }
@@ -352,64 +523,14 @@ export function apply(rawCtx: unknown, rawConfig: Partial<MnekoPluginConfig> = {
     }
     if (typeof ctx.inject === 'function') {
       ctx.inject(['llm'], () => {
-        syncBridgeIfEnabled(false)
+        void bootPromise.then(() => {
+          if (!pluginDisposed && runtimeState.effectiveEnabled) syncBridgeIfEnabled(false)
+        })
       })
     } else {
-      syncBridgeIfEnabled(false)
-    }
-  }
-
-  if (config.injectMemory && !runtime.worker?.binding?.suppliedWake && runtime.worker?.online !== false) {
-    const mountLifecycle = (targetCtx: CordisHostContext) => {
-      const disposeLifecycle = attachMnekoAgentLifecycle(targetCtx, runtime, config)
-      if (typeof targetCtx.effect === 'function') {
-        targetCtx.effect(() => disposeLifecycle)
-      } else {
-        targetCtx.on('dispose', disposeLifecycle)
-      }
-    }
-    if (typeof ctx.inject === 'function') {
-      ctx.inject(['agents'], subCtx => {
-        mountLifecycle(subCtx)
+      void bootPromise.then(() => {
+        if (!pluginDisposed && runtimeState.effectiveEnabled) syncBridgeIfEnabled(false)
       })
-    } else {
-      mountLifecycle(ctx)
-    }
-  }
-
-  if (config.registerTools) {
-    const mountTools = (targetCtx: CordisHostContext) => {
-      const disposeTools = registerMnekoTools(targetCtx, runtime, config)
-      if (typeof targetCtx.effect === 'function') {
-        targetCtx.effect(() => disposeTools)
-      } else {
-        targetCtx.on('dispose', disposeTools)
-      }
-    }
-    if (typeof ctx.inject === 'function') {
-      ctx.inject(['tools'], subCtx => {
-        mountTools(subCtx)
-      })
-    } else {
-      mountTools(ctx)
-    }
-  }
-
-  if (config.routingGuidance) {
-    const mountGuidance = (targetCtx: CordisHostContext) => {
-      const disposeGuidance = registerMnekoRoutingGuidance(targetCtx, config)
-      if (typeof targetCtx.effect === 'function') {
-        targetCtx.effect(() => disposeGuidance)
-      } else {
-        targetCtx.on('dispose', disposeGuidance)
-      }
-    }
-    if (typeof ctx.inject === 'function') {
-      ctx.inject(['systemPrompt'], subCtx => {
-        mountGuidance(subCtx)
-      })
-    } else {
-      mountGuidance(ctx)
     }
   }
 }
