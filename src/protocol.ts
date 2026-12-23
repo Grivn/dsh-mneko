@@ -2,7 +2,7 @@ export const MNEKO_PLUGIN_ID = 'dsh-mneko' as const
 export const MNEKO_RPC_CHANNEL = '/mneko-rpc' as const
 export const MNEKO_EMBED_PROTOCOL = 'mneko:host:v1' as const
 
-export const DEFAULT_MNEKO_RUNTIME_VERSION = 'v1.0.0' as const
+export const DEFAULT_MNEKO_RUNTIME_VERSION = 'v1.0.2' as const
 
 export function defaultMnekoReleaseBaseUrl(
   version: string = DEFAULT_MNEKO_RUNTIME_VERSION,
@@ -11,7 +11,7 @@ export function defaultMnekoReleaseBaseUrl(
 }
 
 export const DEFAULT_MNEKO_RELEASE_BASE_URL =
-  'https://github.com/mnemon-dev/mneko-release/releases/download/v1.0.0' as const
+  'https://github.com/mnemon-dev/mneko-release/releases/download/v1.0.2' as const
 export const MNEKO_DESKTOP_RELEASE_URL =
   'https://github.com/mnemon-dev/mneko-release/releases' as const
 

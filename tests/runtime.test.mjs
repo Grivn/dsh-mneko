@@ -813,7 +813,7 @@ function buildTarGz(entries) {
 test('release metadata, release target matrix, and HTTPS/loopback URL policy', async () => {
   const pkg = JSON.parse(await fs.readFile(path.join(ROOT, 'package.json'), 'utf8'))
   assert.equal(pkg.name, 'dsh-mneko')
-  assert.equal(pkg.version, '1.1.1')
+  assert.equal(pkg.version, '1.1.2')
   assert.equal(pkg.license, 'MIT')
   assert.deepEqual(pkg.publishConfig, { access: 'public', tag: 'latest' })
   assert.deepEqual(pkg.repository, { type: 'git', url: 'git+https://github.com/Grivn/dsh-mneko.git' })
@@ -833,21 +833,21 @@ test('release metadata, release target matrix, and HTTPS/loopback URL policy', a
   assert.equal(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-sidebar-right'), true)
   assert.equal(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-locale'), true)
 
-  assert.equal(DEFAULT_MNEKO_RUNTIME_VERSION, 'v1.0.0')
-  assert.equal(DEFAULT_MNEKO_RELEASE_BASE_URL, 'https://github.com/mnemon-dev/mneko-release/releases/download/v1.0.0')
+  assert.equal(DEFAULT_MNEKO_RUNTIME_VERSION, 'v1.0.2')
+  assert.equal(DEFAULT_MNEKO_RELEASE_BASE_URL, 'https://github.com/mnemon-dev/mneko-release/releases/download/v1.0.2')
   assert.equal(MNEKO_DESKTOP_RELEASE_URL, 'https://github.com/mnemon-dev/mneko-release/releases')
 
   assert.deepEqual(resolveMnekoReleaseTarget('darwin', 'arm64'), {
     os: 'darwin',
     arch: 'arm64',
-    version: 'v1.0.0',
-    archiveName: 'mneko-runtime-v1.0.0-darwin-arm64.tar.gz',
+    version: 'v1.0.2',
+    archiveName: 'mneko-runtime-v1.0.2-darwin-arm64.tar.gz',
   })
-  assert.equal(resolveMnekoReleaseTarget('darwin', 'x64')?.archiveName, 'mneko-runtime-v1.0.0-darwin-amd64.tar.gz')
-  assert.equal(resolveMnekoReleaseTarget('linux', 'arm64')?.archiveName, 'mneko-runtime-v1.0.0-linux-arm64.tar.gz')
-  assert.equal(resolveMnekoReleaseTarget('linux', 'x64')?.archiveName, 'mneko-runtime-v1.0.0-linux-amd64.tar.gz')
-  assert.equal(resolveMnekoReleaseTarget('win32', 'x64')?.archiveName, 'mneko-runtime-v1.0.0-windows-amd64.tar.gz')
-  assert.equal(resolveMnekoReleaseTarget('win32', 'arm64')?.archiveName, 'mneko-runtime-v1.0.0-windows-arm64.tar.gz')
+  assert.equal(resolveMnekoReleaseTarget('darwin', 'x64')?.archiveName, 'mneko-runtime-v1.0.2-darwin-amd64.tar.gz')
+  assert.equal(resolveMnekoReleaseTarget('linux', 'arm64')?.archiveName, 'mneko-runtime-v1.0.2-linux-arm64.tar.gz')
+  assert.equal(resolveMnekoReleaseTarget('linux', 'x64')?.archiveName, 'mneko-runtime-v1.0.2-linux-amd64.tar.gz')
+  assert.equal(resolveMnekoReleaseTarget('win32', 'x64')?.archiveName, 'mneko-runtime-v1.0.2-windows-amd64.tar.gz')
+  assert.equal(resolveMnekoReleaseTarget('win32', 'arm64')?.archiveName, 'mneko-runtime-v1.0.2-windows-arm64.tar.gz')
   assert.equal(resolveMnekoReleaseTarget('freebsd', 'x64'), null)
   assert.equal(resolveMnekoReleaseTarget('linux', 'ia32'), null)
 

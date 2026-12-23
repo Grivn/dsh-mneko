@@ -60,7 +60,7 @@ export interface DshLlmGenerateOptions {
   tools?: DshLlmToolSchema[]
   temperature?: number
   maxTokens?: number
-  stop?: string[]
+  stop?: readonly string[]
   signal?: AbortSignal
 }
 
@@ -96,20 +96,29 @@ export interface DshPreparedLlmCall {
     model: string
     maxTokens?: number
     reasoningEffort?: string
+    temperature?: number
+    stop?: readonly string[]
   }
   stream(options: DshLlmGenerateOptions): AsyncIterable<DshLlmStreamChunk>
+}
+
+export interface DshHostLlmControls {
+  maxTokens?: number
+  reasoningEffort?: string
+  temperature?: number
+  stop?: string[]
 }
 
 export interface DshHostLlmService {
   listProviders(): DshLlmProviderInfo[]
   listModels(provider: string): Promise<readonly DshLlmModelInfo[]>
   prepareCall?(
-    config: { provider: string; model: string; maxTokens?: number; reasoningEffort?: string },
+    config: { provider: string; model: string } & DshHostLlmControls,
     signal?: AbortSignal,
     configure?: (
-      controls: { maxTokens?: number; reasoningEffort?: string },
+      controls: DshHostLlmControls,
       modelInfo: DshLlmResolvedModelInfo,
-    ) => { maxTokens?: number; reasoningEffort?: string },
+    ) => DshHostLlmControls,
   ): Promise<DshPreparedLlmCall>
   stream(options: DshLlmGenerateOptions): AsyncIterable<DshLlmStreamChunk>
 }
@@ -173,7 +182,8 @@ interface ReplayCacheEntry {
 
 const MAX_BODY_BYTES = 8 * 1024 * 1024
 const REPLAY_CACHE_CAP = 64
-const LIGHT_EFFORT_ORDER = ['none', 'minimal', 'low']
+const LIGHT_EFFORT_ORDER = ['off', 'none', 'minimal', 'low']
+const NON_THINKING_EFFORTS = new Set(['off', 'none'])
 
 function extractTextContent(raw: unknown): string {
   if (typeof raw === 'string') return raw
@@ -647,31 +657,42 @@ export class DshMnekoLlmBridge {
             provider: route.provider,
             model: route.model,
             ...(maxTokens !== undefined ? { maxTokens } : {}),
+            ...(typeof payload.temperature === 'number' ? { temperature: payload.temperature } : {}),
+            ...(stop && stop.length > 0 ? { stop } : {}),
           },
           ac.signal,
           (controls, modelInfo) => {
             const efforts = modelInfo.reasoning?.efforts ?? []
             if (efforts.length === 0) return controls
+            let pickedEffort: string | undefined
             if (wantsThinking && requestedEffort && efforts.some(e => e.id === requestedEffort)) {
-              return { ...controls, reasoningEffort: requestedEffort }
-            }
-            if (!wantsThinking) {
+              pickedEffort = requestedEffort
+            } else if (!wantsThinking) {
               for (const pref of LIGHT_EFFORT_ORDER) {
                 if (efforts.some(e => e.id === pref)) {
-                  return { ...controls, reasoningEffort: pref }
+                  pickedEffort = pref
+                  break
                 }
               }
             }
-            return controls
+            const effectiveEffort = pickedEffort ?? modelInfo.reasoning?.defaultEffort
+            const next: DshHostLlmControls = {
+              ...controls,
+              ...(pickedEffort !== undefined ? { reasoningEffort: pickedEffort } : {}),
+            }
+            if (effectiveEffort && !NON_THINKING_EFFORTS.has(effectiveEffort) && next.temperature !== undefined && next.temperature !== 1) {
+              delete next.temperature
+            }
+            return next
           },
         )
+        const preparedStop = prepared.config.stop ? [...prepared.config.stop] : undefined
         streamIter = prepared.stream({
           ...prepared.config,
+          ...(preparedStop ? { stop: preparedStop } : {}),
           messages,
           ...(system !== undefined ? { system } : {}),
           ...(tools.length > 0 ? { tools } : {}),
-          ...(typeof payload.temperature === 'number' ? { temperature: payload.temperature } : {}),
-          ...(stop && stop.length > 0 ? { stop } : {}),
           signal: ac.signal,
         })
       } else {

@@ -18,26 +18,42 @@ test('DshMnekoLlmBridge follows DSH default model dynamically, translates tools 
       return [{ id: 'deepseek-chat', name: 'DeepSeek V3' }]
     },
     async prepareCall(config, _signal, configure) {
+      const isDeepSeek = config.provider.startsWith('deepseek')
       const modelInfo = {
         provider: config.provider,
         id: config.model,
         name: config.model,
         defaultMaxTokens: 4096,
         reasoning: {
-          efforts: [{ id: 'low' }, { id: 'high' }],
+          efforts: isDeepSeek ? [{ id: 'off' }, { id: 'low' }, { id: 'high' }] : [{ id: 'low' }, { id: 'high' }],
           defaultEffort: 'high',
         },
       }
-      const next = configure ? configure({ maxTokens: config.maxTokens }, modelInfo) : {}
+      const { provider, model, ...controls } = config
+      const next = configure ? configure(structuredClone(controls), modelInfo) : controls
       const resolvedConfig = {
-        provider: config.provider,
-        model: config.model,
+        provider,
+        model,
+        ...(next.temperature !== undefined ? { temperature: next.temperature } : {}),
+        ...(next.stop !== undefined ? { stop: [...next.stop] } : {}),
         maxTokens: next.maxTokens ?? modelInfo.defaultMaxTokens,
         reasoningEffort: next.reasoningEffort ?? modelInfo.reasoning.defaultEffort,
       }
       return {
         config: resolvedConfig,
         async *stream(options) {
+          if (
+            options.provider !== resolvedConfig.provider ||
+            options.model !== resolvedConfig.model ||
+            options.reasoningEffort !== resolvedConfig.reasoningEffort ||
+            options.temperature !== resolvedConfig.temperature ||
+            options.maxTokens !== resolvedConfig.maxTokens ||
+            JSON.stringify(options.stop) !== JSON.stringify(resolvedConfig.stop)
+          ) {
+            const err = new Error('prepared LLM call config changed before adapter dispatch')
+            err.code = 'INVALID_PREPARED_CALL'
+            throw err
+          }
           observedCalls.push(options)
           const hasToolResult = options.messages.some(m => m.role === 'tool')
           if (options.tools?.length && !hasToolResult) {
@@ -159,12 +175,17 @@ test('DshMnekoLlmBridge follows DSH default model dynamically, translates tools 
       },
       body: JSON.stringify({
         model: 'dsh-default',
+        temperature: 0,
+        stop: ['</end>'],
         messages: [{ role: 'user', content: 'Ping' }],
       }),
     })
     assert.equal(turn3Res.status, 200)
     assert.equal(observedCalls[2].provider, 'deepseek-official')
     assert.equal(observedCalls[2].model, 'deepseek-chat')
+    assert.equal(observedCalls[2].reasoningEffort, 'off')
+    assert.equal(observedCalls[2].temperature, 0)
+    assert.deepEqual(observedCalls[2].stop, ['</end>'])
   } finally {
     bridge.dispose()
   }
